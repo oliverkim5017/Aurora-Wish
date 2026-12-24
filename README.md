@@ -30,8 +30,9 @@ you hover over them.
 - **Photo snow** — add local photos from the tray or Preview and watch them
   drift as small snowflake-framed circular thumbnails. Hovering enlarges a
   photo; moving away shrinks it again. Photos never leave your PC.
-- **Gesture control** — move, gust, glow, and transform with mouse gestures,
-  optionally paired with local webcam hand tracking.
+- **Gesture control** — move, gust, glow, and transform with local webcam hand
+  tracking; Preview & Controls and the browser demo also accept mouse and
+  keyboard scene controls.
 - **Original generative soundtrack** — a 72 bpm music-box lullaby over a soft
   pad, with gesture chimes, synthesized live with Web Audio. No audio files.
 - **Preview & Controls** — an optional companion window with onboarding,
@@ -186,7 +187,7 @@ Controls** runs it with `--preview`.
 | Intent | Webcam gesture | Preview / browser demo | Live desktop (behind icons) |
 |---|---|---|---|
 | **Move** | Keep a hand in frame; the light follows your index fingertip | Move the mouse; arrow keys / WASD also nudge the orb | Move the cursor over the desktop |
-| **Gust** | Sweep an open palm sideways | Sweep the cursor quickly sideways, or press **G** | Sweep the cursor quickly sideways |
+| **Gust** | Sweep an open palm sideways | Sweep the cursor quickly sideways, or press **G** | Not via desktop mouse sweep; press **G** in Preview (relayed) or use the webcam sweep |
 | **Glow** | Hold an open palm toward the camera | Hold the left mouse button on the scene, or hold **Space** | Hold the left mouse button on the desktop |
 | **Transform** | Hold a closed fist (one change per fist; release and close again) | Double-click the scene, press **N** or **X**, scroll the wheel, or click a formation pill | Middle-click the primary desktop, or tray → **Next sculpture** |
 
@@ -204,12 +205,17 @@ or `X` advances to the next sculpture; arrow keys / `WASD` nudge the orb;
 toggles sound; `H` (or the `?` toolbar button) toggles the legend; `F` toggles
 fullscreen; `Esc` leaves fullscreen.
 
-Mouse gestures use a fast horizontal excursion detector (about 16% of the
-window width inside 340 ms, with a 1.1 s cooldown). On the live desktop, input
-is forwarded only while the window under the cursor belongs to the desktop
-shell (`Progman` / `WorkerW`); moving over the taskbar or another app stops
-forwarding and releases the glow. The host never installs hooks and never
-blocks or injects mouse input.
+The mouse-sweep gust detector (a fast horizontal excursion of about 16% of the
+window width inside 340 ms, with a 1.1 s cooldown) is active only in Preview
+and the browser demo. On the live desktop, the host forwards only pointer move,
+left-button press/release (glow), middle-click (transform), and pointer-leave
+events, and only while the root window under the cursor is the desktop
+(`Progman` / `WorkerW`); moving over the taskbar or another app stops forwarding
+and releases the glow. The relay does not run the mouse-sweep detector, so a
+live-desktop Gust comes from the webcam open-palm sweep or from Preview: its
+**G** key or mouse sweep sends the host a `gust` command. In the standalone
+browser demo, **G** and the mouse sweep gust only that page. The host never
+installs hooks and never blocks or injects mouse input.
 
 ## Sound
 
@@ -242,8 +248,9 @@ rising wish shimmer, a gather/bloom arpeggio, and a settle chime.
   permission requests are denied, and navigation is restricted to that origin.
 - **Supported poses.** `Open_Palm` (glow + sideways wave) and `Closed_Fist`
   (transform). Other recognized poses only move the pointer; a missing, denied,
-  or busy camera leaves mouse gestures fully working. Gesture thresholds live
-  in `web/js/gestures.js`.
+  or busy camera leaves Preview's mouse/keyboard controls and the live
+  desktop's mouse relay (move, glow, transform) working. Gesture thresholds
+  live in `web/js/gestures.js`.
 - **Hardware note.** This build PC has no webcam. The software pipeline was
   verified with Chrome's fake camera device (model loads, camera activates,
   frames are processed, Stop releases tracks) and the no-camera fallback is
@@ -454,9 +461,10 @@ the automated preview/relay tests.
   The host passes `--autoplay-policy=no-user-gesture-required`; if Web Audio
   cannot start, the scene stays silent and the toggle reflects the failure.
 - **Camera prompts or failures.** A missing, denied, or busy camera shows a
-  short message in Preview and leaves mouse gestures fully active; wallpaper
-  mode reports `camera: "unavailable"` in `status.json` and keeps running. It
-  does not prompt repeatedly.
+  short message in Preview and leaves Preview's mouse/keyboard controls and the
+  live desktop's mouse relay working; wallpaper mode reports
+  `camera: "unavailable"` in `status.json` and keeps running. It does not prompt
+  repeatedly.
 - **Uninstall / rollback.** Uninstall Aurora Wish to stop the host and remove
   the installed program, shortcuts, and autostart value. Your photos and other
   data remain in `%LOCALAPPDATA%\AuroraWish`; delete that folder manually to
