@@ -177,8 +177,113 @@ async function run() {
   }
 }
 
+// ---------------------------------------------------------------- camera checks
+async function runCameraChecks() {
+  const server = await startStaticServer(WEB);
+  try {
+    // (a) Normal flags on this camera-less PC: graceful unavailable, overlay usable.
+    {
+      const session = await launchChrome({ width: 1280, height: 800 });
+      const { cdp } = session;
+      const errs = [];
+      cdp.on('Runtime.exceptionThrown', (p) => errs.push(p.exceptionDetails?.exception?.description || 'exception'));
+      cdp.on('Runtime.consoleAPICalled', (p) => {
+        if (p.type !== 'error') return;
+        const text = p.args.map((a) => a.value ?? a.description).join(' ');
+        // MediaPipe's WASM runtime prints this informational line through console.error.
+        if (/^INFO: .*(XNNPACK|TensorFlow Lite)/.test(text)) return;
+        errs.push(text);
+      });
+      const state = () => cdp.evaluate('window.__aurora.getState()');
+      const rect = async (sel) => cdp.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
+      const click = async (sel) => {
+        const r = await rect(sel);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y });
+        await sleep(30);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', buttons: 1, clickCount: 1 });
+        await sleep(35);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', buttons: 0, clickCount: 1 });
+      };
+      try {
+        await cdp.send('Page.navigate', { url: `${server.url}/index.html?mode=standalone&hint=0` });
+        await waitFor('ready (no-camera)', () => cdp.evaluate("document.body.dataset.ready === 'true'"), { timeoutMs: 25000 });
+        await waitFor('tree settled', async () => (await state()).settled, { timeoutMs: 30000 });
+        await click('#handBtn');
+        await waitFor('camera unavailable', async () => (await state()).camera.status === 'unavailable', { timeoutMs: 10000, intervalMs: 120 });
+        const s = await state();
+        assert.match(String(s.camera.reason || ''), /camera/i, 'no-camera reason is user-readable');
+        assert.equal(s.entered, false, 'overlay stays available after camera failure');
+        const msg = await cdp.evaluate("document.querySelector('#introError').textContent");
+        assert.match(msg, /camera/i, 'overlay shows camera error');
+        assert.equal(await cdp.evaluate("document.querySelector('#intro').checkVisibility()"), true);
+        // Mouse entry still works after failure.
+        await click('#enterBtn');
+        await waitFor('mouse entry after camera failure', async () => (await state()).entered === true, { timeoutMs: 4000 });
+        assert.equal(await cdp.evaluate("document.querySelector('#handPanel').hidden"), true);
+        const r = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+        writeFileSync(join(ART, '08-camera-unavailable.png'), Buffer.from(r.data, 'base64'));
+        assert.deepEqual(errs, [], 'no camera-unavailable page errors');
+        console.log('  camera unavailable path: OK');
+      } finally { await session.close(); }
+    }
+
+    // (b) Fake camera device: full local pipeline through MediaPipe on bundled assets.
+    {
+      const session = await launchChrome({ width: 1280, height: 720, extraArgs: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] });
+      const { cdp } = session;
+      const errs = [], requests = [];
+      cdp.on('Runtime.exceptionThrown', (p) => errs.push(p.exceptionDetails?.exception?.description || 'exception'));
+      cdp.on('Runtime.consoleAPICalled', (p) => {
+        if (p.type !== 'error') return;
+        const text = p.args.map((a) => a.value ?? a.description).join(' ');
+        // MediaPipe's WASM runtime prints this informational line through console.error.
+        if (/^INFO: .*(XNNPACK|TensorFlow Lite)/.test(text)) return;
+        errs.push(text);
+      });
+      cdp.on('Network.requestWillBeSent', (p) => requests.push(p.request.url));
+      await cdp.send('Network.enable');
+      const state = () => cdp.evaluate('window.__aurora.getState()');
+      const rect = async (sel) => cdp.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.left + r.width/2, y: r.top + r.height/2 }; })()`);
+      const click = async (sel) => {
+        const r = await rect(sel);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y });
+        await sleep(30);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', buttons: 1, clickCount: 1 });
+        await sleep(35);
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', buttons: 0, clickCount: 1 });
+      };
+      try {
+        await cdp.send('Page.navigate', { url: `${server.url}/index.html?mode=standalone&hint=0` });
+        await waitFor('ready (fake camera)', () => cdp.evaluate("document.body.dataset.ready === 'true'"), { timeoutMs: 25000 });
+        await waitFor('tree settled (fake camera)', async () => (await state()).settled, { timeoutMs: 30000 });
+        await click('#handBtn');
+        await waitFor('camera active with fake device', async () => {
+          const s = await state();
+          return s.camera.status === 'active' && s.camera.ready === true && s.camera.frameCount > 5;
+        }, { timeoutMs: 45000, intervalMs: 250 });
+        const s = await state();
+        assert.equal(s.entered, true, 'successful camera start enters the scene');
+        assert.equal(await cdp.evaluate("document.querySelector('#handPanel').hidden"), false, 'hand panel visible while tracking');
+        await sleep(350);
+        const r = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true });
+        writeFileSync(join(ART, '09-camera-fake.png'), Buffer.from(r.data, 'base64'));
+        await click('#camBtn');
+        await waitFor('camera stopped', async () => (await state()).camera.status === 'off', { timeoutMs: 6000, intervalMs: 100 });
+        assert.equal(await cdp.evaluate("document.querySelector('#handPanel').hidden"), true);
+        const bad = requests.filter((u) => !u.startsWith(server.url) && !u.startsWith('data:') && !u.startsWith('blob:'));
+        assert.deepEqual(bad, [], 'camera pipeline uses only local bundled assets');
+        assert.deepEqual(errs, [], 'no fake-camera page errors');
+        console.log(`  camera fake-device path: OK (frames=${s.camera.frameCount}, requests=${requests.length})`);
+      } finally { await session.close(); }
+    }
+  } finally {
+    await server.close();
+  }
+}
+
 try {
   await run();
+  await runCameraChecks();
   console.log('browser-smoke: PASS');
 } catch (err) {
   failed = true;

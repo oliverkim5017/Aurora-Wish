@@ -3,6 +3,7 @@
 import { createEngine } from './engine.js';
 import { PARTICLE_COUNT, FORMATION_META, buildFormations, rasterizeTextSamples } from './formations.js';
 import { WaveDetector } from './gestures.js';
+import { HandsController, handLabelText, HAND_CONNECTIONS } from './hands.js';
 
 const FORM_NAMES = FORMATION_META.map((m) => m.id);
 const FORM_LABELS = FORMATION_META.map((m) => m.label);
@@ -128,6 +129,8 @@ async function boot() {
   const audioState = { enabled: false, contextState: 'uninitialized', musicLoop: false };
   const cameraState = { status: 'off', reason: null, ready: false, running: false, label: 'No hand', score: 0, frameCount: 0 };
   let skeletonFrames = 0;
+  let hands = null;
+  let pendingCameraEnter = false;
 
   const glowOn = () => Object.values(glowSources).some(Boolean);
   const syncGlow = () => engine.setGlow(glowOn());
@@ -184,6 +187,7 @@ async function boot() {
   function enterScene({ instant = false } = {}) {
     if (entered) return;
     entered = true;
+    pendingCameraEnter = false;
     if (instant) document.body.classList.add('instant');
     els.enterBtn.blur();
     document.body.dataset.entered = 'true';
@@ -191,6 +195,147 @@ async function boot() {
     virtualPointer.y = Math.round(window.innerHeight * 0.43);
     if (initialNoHint) setHint(false);
     else setHint(true, true);
+    updateCameraUI();
+  }
+
+  // --------------------------------------------------------------- hand camera
+  function drawHandSkeleton(landmarks) {
+    const canvas = els.handCanvas;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const w = canvas.width, h = canvas.height;
+    ctx.clearRect(0, 0, w, h);
+    if (!landmarks || !landmarks.length) return;
+    const pts = landmarks.map((lm) => [(1 - lm.x) * w, lm.y * h]);
+    ctx.save();
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(150, 220, 255, 0.84)';
+    ctx.shadowColor = 'rgba(92, 171, 255, 0.6)';
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    for (const [a, b] of HAND_CONNECTIONS) {
+      const A = pts[a], B = pts[b];
+      if (!A || !B) continue;
+      ctx.moveTo(A[0], A[1]);
+      ctx.lineTo(B[0], B[1]);
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(232, 247, 255, 0.94)';
+    for (const [x, y] of pts) {
+      ctx.beginPath();
+      ctx.arc(x, y, 2.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function updateCameraUI() {
+    const active = cameraState.status === 'active';
+    const busy = cameraState.status === 'starting';
+    els.camBtn.setAttribute('aria-pressed', String(active || busy));
+    els.handBtn.disabled = busy;
+    const showPanel = active && entered && mode !== 'wallpaper';
+    els.handPanel.hidden = !showPanel;
+    if (showPanel) {
+      els.handLabel.textContent = handLabelText(cameraState.label, cameraState.label !== 'None');
+    }
+  }
+
+  function releaseCameraSources() {
+    glowSources.camera = false;
+    syncGlow();
+    if (lastPointerSource === 'camera') {
+      engine.pointerLeave();
+      lastPointerSource = null;
+    }
+    drawHandSkeleton(null);
+  }
+
+  function onHandsStatus(next) {
+    Object.assign(cameraState, next);
+    if (next.status === 'unavailable') {
+      releaseCameraSources();
+      const reason = next.reason || 'Hand tracking is unavailable — mouse gestures still work.';
+      if (pendingCameraEnter) {
+        pendingCameraEnter = false;
+        els.introError.textContent = reason;
+      } else if (entered) {
+        showToast(reason);
+      }
+    } else if (next.status === 'off') {
+      releaseCameraSources();
+    } else if (next.status === 'starting') {
+      if (pendingCameraEnter) els.introError.textContent = 'Waking hand tracking…';
+    } else if (next.status === 'active') {
+      els.introError.textContent = '';
+      if (pendingCameraEnter) {
+        pendingCameraEnter = false;
+        enterScene({ instant: false });
+      } else if (entered) {
+        showToast('Hand tracking active');
+      }
+    }
+    updateCameraUI();
+  }
+
+  function onHandSignals(signals) {
+    if (!signals) return;
+    if (signals.pointerActive && signals.pointer) {
+      engine.setPointer(signals.pointer.x * window.innerWidth, signals.pointer.y * window.innerHeight);
+      lastPointerSource = 'camera';
+    } else if (lastPointerSource === 'camera') {
+      engine.pointerLeave();
+      lastPointerSource = null;
+    }
+    if (glowSources.camera !== signals.glow) {
+      glowSources.camera = signals.glow;
+      syncGlow();
+      if (signals.glow) {
+        const now = performance.now();
+        if (now - lastGlowToast > 4500) { lastGlowToast = now; showToast('Make a wish'); }
+      }
+    }
+    if (signals.gust) triggerGust(1);
+    if (signals.transform) nextFormation('gesture');
+  }
+
+  function onHandFrame({ landmarks, label, score }) {
+    cameraState.label = landmarks ? label : 'None';
+    cameraState.score = score || 0;
+    if (hands) cameraState.frameCount = hands.getState().frameCount;
+    skeletonFrames++;
+    if (entered && cameraState.status === 'active') {
+      drawHandSkeleton(landmarks);
+      els.handLabel.textContent = handLabelText(label, !!landmarks);
+    }
+  }
+
+  async function enableCameraForEntry() {
+    if (!hands) return;
+    els.handBtn.blur();
+    els.introError.textContent = '';
+    if (hands.getState().status === 'active') {
+      enterScene({ instant: false });
+      return;
+    }
+    pendingCameraEnter = true;
+    els.introError.textContent = 'Waking hand tracking…';
+    await hands.start();
+  }
+
+  function toggleCamera() {
+    if (!hands) return;
+    const st = hands.getState().status;
+    if (st === 'active' || st === 'starting') {
+      hands.stop();
+    } else {
+      pendingCameraEnter = false;
+      els.introError.textContent = '';
+      hands.start();
+    }
   }
 
   function releaseLocalPointers() {
@@ -302,6 +447,7 @@ async function boot() {
     }
     if (interactive) return;
     if (k === 'g' || k === 'G') { triggerGust(1); return; }
+    if (k === 'c' || k === 'C') { toggleCamera(); return; }
     if (k === 'n' || k === 'N' || k === 'x' || k === 'X') { nextFormation('key'); return; }
     if (k >= '1' && k <= '4') { goToFormation(Number(k) - 1, 'key'); return; }
     const dirs = {
@@ -329,6 +475,8 @@ async function boot() {
   });
 
   els.enterBtn.addEventListener('click', () => enterScene({ instant: false }));
+  els.handBtn.addEventListener('click', enableCameraForEntry);
+  els.camBtn.addEventListener('click', () => { toggleCamera(); els.camBtn.blur(); });
   for (const pill of els.pills) {
     pill.addEventListener('click', () => {
       goToFormation(Number(pill.dataset.formation), 'pill');
@@ -339,12 +487,22 @@ async function boot() {
   els.fsBtn.addEventListener('click', () => { toggleFullscreen(); els.fsBtn.blur(); });
   window.addEventListener('resize', () => engine.resize());
 
+  if (mode === 'standalone') {
+    hands = new HandsController({
+      videoElement: els.handVideo,
+      onStatus: onHandsStatus,
+      onSignals: onHandSignals,
+      onFrame: onHandFrame,
+    });
+  }
+
   // --------------------------------------------------------------- initial UI
   applyFormationUI(initialIndex);
   document.body.dataset.entered = 'false';
   if (initialNoHint) els.hint.classList.add('hidden');
   els.helpBtn.setAttribute('aria-pressed', String(!initialNoHint));
   if (initialEntered) enterScene({ instant: true });
+  updateCameraUI();
 
   window.__engine = engine;
   window.__forms = forms;
@@ -360,7 +518,7 @@ async function boot() {
         webgl: s.webgl || 'webgl2',
         reducedMotion,
         audio: { ...audioState },
-        camera: { ...cameraState },
+        camera: hands ? { ...cameraState, ...hands.getState() } : { ...cameraState },
         skeletonFrames,
       };
     },
