@@ -5,6 +5,7 @@ import { PARTICLE_COUNT, FORMATION_META, buildFormations, rasterizeTextSamples }
 import { WaveDetector } from './gestures.js';
 import { HandsController, handLabelText, HAND_CONNECTIONS } from './hands.js';
 import { createAudio } from './audio.js';
+import { createPhotoSnow } from './photos.js';
 
 const FORM_NAMES = FORMATION_META.map((m) => m.id);
 const FORM_LABELS = FORMATION_META.map((m) => m.label);
@@ -30,6 +31,7 @@ const els = {
   toast: $('#toast'),
   fallback: $('#fallback'),
   title: $('#title'),
+  photoLayer: $('#photoLayer'),
   handPanel: $('#handPanel'),
   handVideo: $('#handVideo'),
   handCanvas: $('#handCanvas'),
@@ -124,6 +126,8 @@ async function boot() {
     } catch (_) { /* host unavailable */ }
     return;
   }
+
+  const photoSnow = createPhotoSnow({ layer: els.photoLayer, reducedMotion });
 
   // ------------------------------------------------------ composition state
   let entered = false;
@@ -545,6 +549,7 @@ async function boot() {
 
   function handlePreviewHostState(msg) {
     previewConnected = msg.connected !== false;
+    if (!previewConnected) photoSnow.clearPointer();
     hostState.connected = previewConnected;
     hostState.previewOpen = msg.previewOpen !== false;
     if (Number.isInteger(msg.formation)) hostState.formation = ((msg.formation % 4) + 4) % 4;
@@ -619,7 +624,10 @@ async function boot() {
         if (Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
           // Host desktop coordinates are normalized 0..1 so 125%/150% DPI
           // scaling (smaller CSS viewport) still lands on the cursor.
-          engine.setPointer(clamp(msg.x, 0, 1) * window.innerWidth, clamp(msg.y, 0, 1) * window.innerHeight);
+          const px = clamp(msg.x, 0, 1) * window.innerWidth;
+          const py = clamp(msg.y, 0, 1) * window.innerHeight;
+          engine.setPointer(px, py);
+          photoSnow.setPointer(px, py);
           lastPointerSource = 'host';
         }
         break;
@@ -638,6 +646,7 @@ async function boot() {
           engine.pointerLeave();
           lastPointerSource = null;
         }
+        photoSnow.clearPointer();
         wave.reset();
         lastMoveX = null; lastMoveY = null;
         break;
@@ -674,6 +683,9 @@ async function boot() {
       case 'setPreviewOpen':
         relayPreviewOpen = !!msg.open;
         break;
+      case 'photos':
+        photoSnow.setPhotos(msg.photos);
+        break;
       default:
         break;
     }
@@ -684,6 +696,8 @@ async function boot() {
     if (isPreview) {
       if (msg.type === 'hostState') handlePreviewHostState(msg);
       else if (msg.type === 'handFrame') handlePreviewHandFrame(msg);
+      else if (msg.type === 'photos') photoSnow.setPhotos(msg.photos);
+      else if (msg.type === 'photoNotice' && typeof msg.message === 'string') showToast(msg.message);
       return;
     }
     if (isWallpaper) handleWallpaperHostMessage(msg);
@@ -696,6 +710,7 @@ async function boot() {
     glowSources.space = false;
     syncGlow();
     engine.pointerLeave();
+    photoSnow.clearPointer();
     wave.reset();
     lastMoveX = null; lastMoveY = null;
     if (wasOn && isPreview && previewConnected) previewSend('glow', { on: false });
@@ -719,6 +734,7 @@ async function boot() {
     if (isPreview && !previewConnected) return;
     if (isInteractive(e.target)) {
       if (engine.getState().pointerActive) engine.pointerLeave();
+      photoSnow.clearPointer();
       wave.reset();
       lastMoveX = null; lastMoveY = null;
       return;
@@ -726,6 +742,7 @@ async function boot() {
     const x = e.clientX, y = e.clientY;
     virtualPointer.x = x; virtualPointer.y = y;
     engine.setPointer(x, y);
+    photoSnow.setPointer(x, y);
     lastPointerSource = 'dom';
     if (lastMoveX !== null && e.pointerType !== 'touch' && !glowSources.space) {
       if (wave.push(x / Math.max(1, window.innerWidth), y / Math.max(1, window.innerHeight), performance.now())) {
@@ -866,7 +883,7 @@ async function boot() {
   }
   els.helpBtn.addEventListener('click', () => { setHint(hintHidden); els.helpBtn.blur(); });
   els.fsBtn.addEventListener('click', () => { toggleFullscreen(); els.fsBtn.blur(); });
-  window.addEventListener('resize', () => engine.resize());
+  window.addEventListener('resize', () => { engine.resize(); photoSnow.resize(); });
 
   if (!isPreview) {
     hands = new HandsController({
@@ -920,6 +937,7 @@ async function boot() {
         audio: audioInfo,
         camera: cameraInfo,
         skeletonFrames,
+        photos: photoSnow.getState(),
       };
     },
     hideHint: () => setHint(false),

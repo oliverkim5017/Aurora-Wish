@@ -620,3 +620,66 @@ body[data-mode="wallpaper"] .hint-key { min-width: 0; }
   .hand-panel { display: none; }
   .intro-actions { margin-top: 18px; }
 }
+
+/* ---------- Photo snowflakes ---------- */
+.photo-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 9;
+  opacity: 0;
+  visibility: hidden;
+}
+body[data-entered="true"] .photo-layer { opacity: 1; visibility: visible; }
+.photo-snowflake {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+}
+.photo-snowflake__rot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+}
+.photo-snowflake__size {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 20px;
+  height: 20px;
+  transform: translate(-50%, -50%);
+  transition: width 220ms ease, height 220ms ease;
+}
+.photo-snowflake__flake {
+  position: absolute;
+  inset: 0;
+  background: url("snowflake.svg") center / contain no-repeat;
+  filter: drop-shadow(0 0 6px rgba(185, 223, 255, 0.5));
+}
+.photo-snowflake--open .photo-snowflake__flake {
+  filter: drop-shadow(0 0 12px rgba(214, 238, 255, 0.85));
+}
+.photo-snowflake__photo {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 50%;
+  height: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  border: 1.5px solid rgba(222, 240, 255, 0.72);
+  box-shadow: 0 0 0 1px rgba(8, 20, 48, 0.35), 0 6px 18px rgba(2, 8, 24, 0.45), 0 0 18px rgba(185, 223, 255, 0.28);
+  opacity: 0.9;
+}
+.photo-snowflake--open .photo-snowflake__photo { opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .photo-snowflake__size { transition: none; }
+}

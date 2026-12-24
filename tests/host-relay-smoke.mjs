@@ -118,6 +118,41 @@ try {
   await waitFor('preview entered', async () => (await pState()).entered === true, { timeoutMs: 4000 });
   await sleep(250);
 
+  // Seeded photo descriptors reach both web surfaces; a real pointer in the preview enlarges a snowflake.
+  await waitFor('wallpaper receives the seeded photo descriptor', async () => {
+    const s = await wallCdp.evaluate('window.__aurora.getState()');
+    return !!(s && s.photos && s.photos.count === 1 && s.photos.items[0].id === 'test photo.png');
+  }, { timeoutMs: 6000, intervalMs: 100 });
+  const seeded = await waitFor('preview renders the seeded photo snowflake', async () => {
+    const s = await pState();
+    return s && s.photos && s.photos.count === 1 && s.photos.items.length === 1 ? s.photos : null;
+  }, { timeoutMs: 6000, intervalMs: 100 });
+  assert.equal(seeded.items[0].id, 'test photo.png', 'preview snowflake id is the seeded photo name');
+  assert.equal(seeded.hoveredId, null, 'seeded preview photo starts closed');
+  const seededPoint = await waitFor('seeded preview snowflake clear of the toolbar', async () => {
+    const s = await pState();
+    const it = s && s.photos && s.photos.items[0];
+    if (!it) return null;
+    const top = await prevCdp.evaluate(`document.elementFromPoint(${it.x}, ${it.y})?.id`);
+    return top === 'scene' ? { x: it.x, y: it.y } : null;
+  }, { timeoutMs: 15000, intervalMs: 150 });
+  await prevCdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: seededPoint.x, y: seededPoint.y, buttons: 0, button: 'none' });
+  const seededOpen = await waitFor('preview hover opens the seeded photo', async () => {
+    const s = await pState();
+    return s.photos && s.photos.hoveredId === 'test photo.png' ? s.photos : null;
+  }, { timeoutMs: 3000, intervalMs: 60 });
+  assert.strictEqual(seededOpen.items[0].size, seededOpen.items[0].openSize, 'hovered seeded photo uses the open target size');
+  assert.ok(seededOpen.items[0].openSize >= 180, `hovered seeded photo is enlarged (openSize=${seededOpen.items[0].openSize})`);
+  const previewViewport = await prevCdp.evaluate('({ w: window.innerWidth, h: window.innerHeight })');
+  const seededCorners = [[8, 8], [8, previewViewport.h - 8], [previewViewport.w - 8, previewViewport.h - 8]];
+  const seededFar = seededCorners.reduce((a, b) => (Math.hypot(b[0] - seededPoint.x, b[1] - seededPoint.y) > Math.hypot(a[0] - seededPoint.x, a[1] - seededPoint.y) ? b : a));
+  await prevCdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: seededFar[0], y: seededFar[1], buttons: 0, button: 'none' });
+  await waitFor('preview hover closes after the pointer leaves', async () => {
+    const s = await pState();
+    return !!(s.photos && s.photos.hoveredId === null && s.photos.items[0].size === seeded.items[0].size);
+  }, { timeoutMs: 3000, intervalMs: 60 });
+  console.log(`  seeded photo rendered in wallpaper+preview; real hover enlarged it to ${seededOpen.items[0].openSize}px and closed on leave`);
+
   // Simulate a camera becoming active (no physical camera on this PC) from the
   // wallpaper page so Preview reveals the hand panel.
   await wPost({ type: 'cameraStatus', status: 'active', reason: null });

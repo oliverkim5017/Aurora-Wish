@@ -99,6 +99,7 @@ async function run() {
     assert.equal(s.connected, true);
     assert.equal(s.entered, false, 'overlay waits for user entry');
     assert.equal(await cdp.evaluate("document.querySelector('#intro').checkVisibility()"), true);
+    assert.equal(await cdp.evaluate("(() => { const el = document.querySelector('#photoLayer'); return el ? getComputedStyle(el).visibility + '/' + getComputedStyle(el).pointerEvents : 'missing #photoLayer'; })()"), 'hidden/none', 'photo layer exists and stays hidden/click-through while the intro is open');
 
     // Enter with mouse: hides overlay, applies music choice via command, never creates AudioContext.
     await clickSel('#enterBtn');
@@ -109,6 +110,81 @@ async function run() {
     assert.equal(await audioCreated(), 0, 'preview must not create an AudioContext');
     assert.equal(await gmCalled(), 0, 'preview must not call getUserMedia');
     await waitFor('overlay hidden after Enter', () => cdp.evaluate("getComputedStyle(document.querySelector('#intro')).visibility === 'hidden'"), { timeoutMs: 2500, intervalMs: 80 });
+    assert.deepEqual((await state()).photos, { count: 0, hoveredId: null, items: [] }, 'no photo snowflakes before the host sends photos');
+
+    // Photo snowflakes: host `photos` descriptors render as tiny snowflakes that enlarge under a real pointer.
+    const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n0sAAAAASUVORK5CYII=';
+    await sendHost({ type: 'photos', photos: [{ id: 'test.png', name: 'test', url: TINY_PNG }] });
+    const photoBase = await waitFor('photo snowflake rendered from host photos message', async () => {
+      const p = (await state()).photos;
+      return p && p.count === 1 && p.items.length === 1 ? p.items[0] : null;
+    }, { timeoutMs: 5000, intervalMs: 80 });
+    assert.equal((await state()).photos.hoveredId, null, 'no photo is open before the pointer reaches it');
+    assert.ok(photoBase.size >= 18 && photoBase.size <= 26, `base snowflake size stays tiny (got ${photoBase.size})`);
+    assert.strictEqual(photoBase.openSize, 224, 'open size follows round(clamp(min(1280,800)*0.28,180,260))');
+    const photoCss = await cdp.evaluate(`(() => {
+      const layer = getComputedStyle(document.querySelector('#photoLayer'));
+      const size = getComputedStyle(document.querySelector('.photo-snowflake__size'));
+      const photo = getComputedStyle(document.querySelector('.photo-snowflake__photo'));
+      return {
+        layer: [layer.position, layer.pointerEvents, layer.overflow, layer.zIndex, layer.opacity, layer.visibility].join(' '),
+        transitionProperty: size.transitionProperty,
+        transitionDuration: size.transitionDuration,
+        radius: photo.borderRadius,
+        fit: photo.backgroundSize,
+      };
+    })()`);
+    assert.equal(photoCss.layer, 'fixed none hidden 9 1 visible', 'entered photo layer is fixed, click-through, clipped, and stacked above the title');
+    assert.equal(photoCss.transitionProperty, 'width, height', 'size wrapper transitions width/height');
+    assert.equal(photoCss.transitionDuration, '0.22s, 0.22s', 'size transition lasts 220 ms');
+    assert.equal(photoCss.radius, '50%', 'photo is circular');
+    assert.equal(photoCss.fit, 'cover', 'photo covers its circle');
+    assert.equal(await cdp.evaluate("getComputedStyle(document.querySelector('.photo-snowflake__flake')).backgroundImage.includes('snowflake.svg')"), true, 'snowflake frame uses the SVG asset');
+    // Wait out the toolbar strip at the top-right so the real pointer lands on the scene canvas.
+    const photoPoint = await waitFor('photo snowflake clear of the toolbar', async () => {
+      const p = (await state()).photos;
+      if (!p || p.count !== 1 || p.items.length !== 1) return null;
+      const it = p.items[0];
+      const top = await cdp.evaluate(`document.elementFromPoint(${it.x}, ${it.y})?.id`);
+      return top === 'scene' ? { x: it.x, y: it.y } : null;
+    }, { timeoutMs: 15000, intervalMs: 150 });
+    await move(photoPoint.x, photoPoint.y);
+    const photoOpen = await waitFor('photo hovered by real CDP mouse move', async () => {
+      const p = (await state()).photos;
+      return p && p.hoveredId === 'test.png' ? p : null;
+    }, { timeoutMs: 3000, intervalMs: 60 });
+    assert.equal(photoOpen.items[0].hovered, true, 'hovered photo flagged');
+    assert.strictEqual(photoOpen.items[0].size, photoOpen.items[0].openSize, 'open target size equals openSize');
+    assert.ok(photoOpen.items[0].openSize >= 180, `hovered photo enlarges (got ${photoOpen.items[0].openSize})`);
+    // Move to the corner farthest from the snowflake so the pointer is certainly outside its hover radius.
+    const photoAt = (await state()).photos.items[0];
+    const corners = [[8, 8], [8, 790], [1272, 790]];
+    const far = corners.reduce((a, b) => (Math.hypot(b[0] - photoAt.x, b[1] - photoAt.y) > Math.hypot(a[0] - photoAt.x, a[1] - photoAt.y) ? b : a));
+    await move(far[0], far[1]);
+    await waitFor('photo hover ends when mouse moves away', async () => (await state()).photos.hoveredId === null, { timeoutMs: 3000, intervalMs: 60 });
+    const photoClosed = (await state()).photos;
+    assert.equal(photoClosed.items[0].hovered, false, 'closed photo no longer flagged');
+    assert.strictEqual(photoClosed.items[0].size, photoBase.size, 'size returns to the base size after hover');
+    assert.equal(await audioCreated(), 0, 'photo hover never creates an AudioContext');
+    assert.equal(await gmCalled(), 0, 'photo hover never calls getUserMedia');
+
+    // Interactive UI clears the open photo instead of hovering through the toolbar.
+    const reopenPoint = await waitFor('photo snowflake clear of the toolbar again', async () => {
+      const p = (await state()).photos;
+      const it = p && p.items[0];
+      if (!it) return null;
+      const top = await cdp.evaluate(`document.elementFromPoint(${it.x}, ${it.y})?.id`);
+      return top === 'scene' ? { x: it.x, y: it.y } : null;
+    }, { timeoutMs: 15000, intervalMs: 150 });
+    await move(reopenPoint.x, reopenPoint.y);
+    await waitFor('photo hovered again', async () => (await state()).photos.hoveredId === 'test.png', { timeoutMs: 2000, intervalMs: 60 });
+    const soundPoint = await rect('#soundBtn');
+    await move(soundPoint.x, soundPoint.y);
+    await waitFor('interactive toolbar clears photo hover', async () => (await state()).photos.hoveredId === null, { timeoutMs: 2000, intervalMs: 60 });
+
+    // photoNotice is shown as a toast in preview only.
+    await sendHost({ type: 'photoNotice', message: 'Added 1 photo.' });
+    await waitFor('photoNotice toast', () => cdp.evaluate("document.querySelector('#toast').textContent.includes('Added 1 photo.')"), { timeoutMs: 2000, intervalMs: 60 });
 
     // Formation pills send commands; local formation waits for hostState.
     await sendHost({ type: 'hostState', formation: 1, cameraStatus: 'unavailable', cameraReason: 'No camera found on this PC — mouse gestures are ready.', cameraEnabled: false, soundEnabled: true, previewOpen: true, connected: true });
@@ -211,6 +287,9 @@ async function run() {
     assert.equal(await gmCalled(), 0, 'preview still never called getUserMedia');
     assert.equal(await audioCreated(), 0, 'preview still never created AudioContext');
 
+    await runPhotoSnowEdgeChecks(cdp);
+    console.log('  photo snow edge semantics: validation/preload/generation/hover/motion/clamp/reduced-motion OK');
+
     const bad = requests.filter((u) => !u.startsWith(server.url) && !u.startsWith('data:'));
     assert.deepEqual(bad, [], 'preview loads no third-party resources');
     assert.deepEqual(pageErrors, [], 'no uncaught preview errors');
@@ -238,6 +317,294 @@ async function runWebglFailureCheck() {
     await session.close();
     await server.close();
   }
+}
+
+// Deterministic edge coverage for web/js/photos.js: real DOM + CSS in a hidden same-origin
+// iframe, with only the two browser APIs it drives (Image loading, animation frames) and
+// Math.random scripted so positions, timing, stale preloads and respawns are reproducible.
+async function runPhotoSnowEdgeChecks(cdp) {
+  await cdp.evaluate(`(async () => {
+    const fail = (msg) => { throw new Error('photo snow edge check: ' + msg); };
+    const eq = (a, b, msg) => { if (a !== b) fail(msg + ' (got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b) + ')'); };
+    const ok = (v, msg) => { if (!v) fail(msg); };
+    const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n0sAAAAASUVORK5CYII=';
+    const degOf = (el) => parseFloat((el.style.transform.match(/rotate\\(([-0-9.eE]+)deg\\)/) || [0, 'NaN'])[1]);
+    const mod = await import('/js/photos.js');
+    const frame = document.createElement('iframe');
+    frame.style.cssText = 'position:fixed;left:0;top:0;width:1280px;height:800px;border:0;visibility:hidden';
+    const loaded = new Promise((r) => { frame.onload = r; });
+    frame.src = 'about:blank';
+    document.body.append(frame);
+    await loaded;
+    const fw = frame.contentWindow;
+    const fd = frame.contentDocument;
+    const makeLayer = () => { const d = fd.createElement('div'); fd.body.append(d); return d; };
+
+    const OrigImage = fw.Image;
+    const OrigRAF = fw.requestAnimationFrame;
+    const origRandom = Math.random;
+    const pending = [];
+    let autoLoad = true;
+    fw.Image = function FakeImage() {
+      this.onload = null; this.onerror = null; this._src = '';
+      Object.defineProperty(this, 'src', {
+        get() { return this._src; },
+        set(v) { this._src = v; if (autoLoad) { if (this.onload) this.onload(); } else pending.push(this); },
+      });
+    };
+    let now = 0;
+    let rafQ = [];
+    fw.requestAnimationFrame = (cb) => { rafQ.push(cb); return rafQ.length; };
+    const step = (ms) => { now += ms; const q = rafQ; rafQ = []; for (const cb of q) cb(now); };
+    let rng = 0.5;
+    let advance = false;
+    Math.random = () => { if (advance) rng = (rng + 0.137) % 1; return rng; };
+    const withRng = (v, fn) => { const prev = rng; rng = v; try { return fn(); } finally { rng = prev; } };
+    const photo = (id) => ({ id, name: id, url: PNG });
+    const spawnWith = (snow, ids, rngs) => {
+      autoLoad = false;
+      pending.length = 0;
+      snow.setPhotos(ids.map(photo));
+      const imgs = pending.splice(0);
+      eq(imgs.length, ids.length, 'every valid descriptor preloads an Image');
+      for (let i = 0; i < imgs.length; i++) withRng(rngs[i], () => { if (imgs[i].onload) imgs[i].onload(); });
+      autoLoad = true;
+    };
+
+    try {
+      // ---- validation, preload failures, stale generations, rebuild clears hover
+      {
+        autoLoad = false;
+        pending.length = 0;
+        const layer = makeLayer();
+        const snow = mod.createPhotoSnow({ layer });
+        eq(snow.getState().count, 0, 'a fresh instance is empty');
+        eq(snow.getState().hoveredId, null, 'a fresh instance has no hovered photo');
+        snow.setPhotos([
+          { id: 'bad-url', name: 'x', url: 'https://evil.example/a.png' },
+          { id: 'http-url', name: 'x', url: 'http://photos.local/a.png' },
+          { id: 'bad-id', url: 'javascript:alert(1)' },
+          { id: 7, name: 'x', url: PNG },
+          { id: 'no-url' },
+          null, 'nope', 42,
+        ]);
+        eq(pending.length, 0, 'invalid descriptors are rejected before any Image preload');
+        snow.setPhotos('not-a-list');
+        eq(pending.length, 0, 'non-array photo lists are ignored');
+        snow.setPhotos([photo('stale')]);
+        eq(pending.length, 1, 'valid descriptor preloads');
+        snow.setPhotos([photo('broken'), photo('fresh')]);
+        eq(pending.length, 3, 'rebuild preloads the new list');
+        const imgs = pending.splice(0);
+        withRng(0.4, () => imgs[0].onload());
+        eq(snow.getState().count, 0, 'a stale generation load is ignored after rebuild');
+        imgs[1].onerror();
+        eq(snow.getState().count, 0, 'a failed preload is skipped');
+        withRng(0.4, () => imgs[2].onload());
+        eq(snow.getState().count, 1, 'only the loaded fresh descriptor appears');
+        eq(snow.getState().items[0].id, 'fresh', 'item id comes from the descriptor');
+        const el = layer.querySelector('.photo-snowflake');
+        ok(el, 'snowflake root exists');
+        eq(el.dataset.photoId, 'fresh', 'root carries data-photo-id');
+        const rot = el.firstElementChild;
+        eq(rot && rot.className, 'photo-snowflake__rot', 'rotation wrapper');
+        const sizeEl = rot.firstElementChild;
+        eq(sizeEl && sizeEl.className, 'photo-snowflake__size', 'size wrapper');
+        eq(sizeEl.children.length, 2, 'size wrapper has flake + photo');
+        eq(sizeEl.children[0].className, 'photo-snowflake__flake', 'flake frame element');
+        eq(sizeEl.children[1].className, 'photo-snowflake__photo', 'photo element');
+        ok(sizeEl.children[1].style.backgroundImage.indexOf('url("' + PNG + '")') === 0, 'photo uses the validated url as background-image');
+        ok(el.style.transform.indexOf('translate3d(') === 0, 'root positioned with translate3d');
+        const it = snow.getState().items[0];
+        ok(it.size >= 18 && it.size <= 26, 'base size stays in 18..26 px');
+        eq(it.openSize, 224, 'open size = round(clamp(min(1280,800)*0.28,180,260))');
+        snow.setPointer(it.x, it.y);
+        eq(snow.getState().hoveredId, 'fresh', 'closed snowflake opens under the pointer');
+        snow.setPhotos([]);
+        const st = snow.getState();
+        eq(st.count, 0, 'rebuild removes previous items');
+        eq(st.hoveredId, null, 'rebuild clears hovered state');
+        eq(layer.children.length, 0, 'rebuild clears the layer DOM');
+        step(16);
+        eq(rafQ.length, 0, 'animation loop stops when no snowflakes remain');
+        autoLoad = true;
+      }
+
+      // ---- reduced motion: static, hover still enlarges; single open; radii; nearest; clamps
+      {
+        autoLoad = true;
+        const layer = makeLayer();
+        const snow = mod.createPhotoSnow({ layer, reducedMotion: true });
+        spawnWith(snow, ['a', 'b', 'c', 'n1', 'n2'], [0.1, 0.9, 0.99, 0.30, 0.306]);
+        const base = snow.getState();
+        eq(base.count, 5, 'five snowflakes spawned');
+        const item = (p, id) => p.items.find((x) => x.id === id);
+        ok(base.items.every((x) => x.size >= 18 && x.size <= 26), 'all base sizes are 18..26 px');
+        ok(base.items.every((x) => x.x >= 0 && x.x <= 1280 && x.y >= 0 && x.y <= 800), 'spawn positions are inside the viewport');
+        eq(rafQ.length, 0, 'reduced motion schedules no animation frames');
+        const snap = JSON.stringify(base.items.map((x) => [x.id, x.x, x.y]));
+        for (let i = 0; i < 5; i++) step(100);
+        eq(JSON.stringify(snow.getState().items.map((x) => [x.id, x.x, x.y])), snap, 'reduced-motion snowflakes never move');
+        eq(rafQ.length, 0, 'reduced motion still schedules nothing after ticks');
+
+        const a = item(base, 'a');
+        snow.setPointer(a.x, a.y);
+        let st = snow.getState();
+        eq(st.hoveredId, 'a', 'pointer on a closed snowflake opens it');
+        const oa = item(st, 'a');
+        eq(oa.size, oa.openSize, 'open target size is the open size');
+        eq(oa.openSize, 224, 'open size at 1280x800 is 224');
+        eq(oa.hovered, true, 'open item flagged hovered');
+        eq(st.items.filter((x) => x.hovered).length, 1, 'only one snowflake open');
+        eq(oa.x, a.x, 'x inside bounds is kept on open');
+        eq(oa.y, 120, 'y near the top is clamped to openSize/2 + 8');
+        eq(layer.querySelector('.photo-snowflake[data-photo-id="a"] .photo-snowflake__size').style.width, '224px', 'DOM size wrapper targets the open size');
+        eq(degOf(layer.querySelector('.photo-snowflake[data-photo-id="a"] .photo-snowflake__rot')), 0, 'rotation resets to zero on open');
+        snow.setPointer(oa.x, oa.y + 116);
+        eq(snow.getState().hoveredId, 'a', 'stays open exactly at openSize/2 + 4 from its center');
+        snow.setPointer(oa.x, oa.y + 116.5);
+        eq(snow.getState().hoveredId, null, 'closes just outside openSize/2 + 4');
+        st = snow.getState();
+        eq(item(st, 'a').size, item(base, 'a').size, 'closing returns to the base size');
+        eq(item(st, 'a').hovered, false, 'closed item not flagged');
+        eq(layer.querySelector('.photo-snowflake[data-photo-id="a"] .photo-snowflake__size').style.width, item(base, 'a').size + 'px', 'DOM shrinks back to the base size');
+
+        const b = item(base, 'b');
+        snow.setPointer(b.x, b.y);
+        st = snow.getState();
+        eq(st.hoveredId, 'b', 'jumping to a far snowflake opens it');
+        eq(st.items.filter((x) => x.hovered).length, 1, 'still only one open after switching');
+        eq(item(st, 'a').hovered, false, 'previously open snowflake closed');
+        const ob = item(st, 'b');
+        eq(ob.x, b.x, 'x inside the right bound is kept on open');
+        eq(ob.y, 680, 'y near the bottom is clamped to height - openSize/2 - 8');
+
+        const c = item(base, 'c');
+        snow.setPointer(c.x, c.y);
+        st = snow.getState();
+        eq(st.hoveredId, 'c', 'pointer on another closed snowflake switches hover');
+        eq(item(st, 'c').x, 1160, 'right-edge clamp holds');
+        eq(item(st, 'c').y, 680, 'bottom-edge clamp holds');
+        eq(st.items.filter((x) => x.hovered).length, 1, 'only c is open');
+
+        const n1 = item(base, 'n1'), n2 = item(base, 'n2');
+        const d = Math.hypot(n2.x - n1.x, n2.y - n1.y);
+        ok(d > 0.1 && d < 10, 'scripted near pair spawned close together (d=' + d + ')');
+        snow.setPointer(n1.x + 0.75 * (n2.x - n1.x), n1.y + 0.75 * (n2.y - n1.y));
+        st = snow.getState();
+        eq(st.hoveredId, 'n2', 'nearest closed snowflake containing the pointer opens');
+        eq(st.items.filter((x) => x.hovered).length, 1, 'only nearest is open');
+
+        snow.clearPointer();
+        eq(snow.getState().hoveredId, null, 'clearPointer closes the open photo');
+        eq(snow.getState().items.filter((x) => x.hovered).length, 0, 'clearPointer clears every hovered flag');
+        const ra = Math.max(item(base, 'a').size / 2 + 4, 12);
+        const aNow = snow.getState().items.find((x) => x.id === 'a');
+        snow.setPointer(aNow.x + ra + 0.1, aNow.y + 0.1);
+        eq(snow.getState().hoveredId, null, 'pointer just outside the closed radius opens nothing');
+        snow.setPointer(aNow.x + ra - 0.1, aNow.y);
+        eq(snow.getState().hoveredId, 'a', 'pointer just inside the closed radius opens the snowflake');
+
+        frame.style.width = '140px'; frame.style.height = '120px';
+        snow.resize();
+        eq(fw.innerWidth, 140, 'test iframe viewport narrowed');
+        st = snow.getState();
+        eq(st.hoveredId, 'a', 'resize keeps the open photo');
+        const oaSmall = item(st, 'a');
+        eq(oaSmall.openSize, 180, 'open size clamps to 180 px on a tiny viewport');
+        eq(oaSmall.size, 180, 'tiny viewport open target is 180 px');
+        eq(oaSmall.x, 90, 'degenerate clamp keeps center at Math.max(half, width-half) in x');
+        eq(oaSmall.y, 90, 'degenerate clamp keeps center at Math.max(half, height-half) in y');
+        snow.clearPointer();
+        snow.resize();
+        st = snow.getState();
+        ok(st.items.every((x) => x.x >= 0 && x.x <= 140 && x.y >= 0 && x.y <= 120), 'resize clamps closed snowflakes into the viewport');
+        frame.style.width = '1280px'; frame.style.height = '800px';
+        snow.resize();
+        eq(snow.getState().items[0].openSize, 224, 'open size recomputed after growing the viewport');
+        snow.setPhotos([]);
+        eq(rafQ.length, 0, 'reduced-motion hover cycles schedule no frames');
+      }
+
+      // ---- motion: falls, pauses on open, resumes from current position, respawns above top
+      {
+        autoLoad = false;
+        pending.length = 0;
+        now = 0; rafQ = [];
+        const layer = makeLayer();
+        const snow = mod.createPhotoSnow({ layer });
+        withRng(0.25, () => snow.setPhotos([photo('fall')]));
+        const img = pending.splice(0)[0];
+        withRng(0.25, () => img.onload());
+        autoLoad = true;
+        eq(rafQ.length, 1, 'falling motion schedules a frame');
+        const p0 = snow.getState().items[0];
+        ok(p0.x >= 0 && p0.x <= 1280 && p0.y >= 0 && p0.y <= 800, 'spawn inside viewport');
+        advance = true;
+        step(16);
+        eq(snow.getState().items[0].y, p0.y, 'first frame only establishes the clock');
+        step(100);
+        const p1 = snow.getState().items[0];
+        ok(p1.y > p0.y, 'snowflake falls downward');
+        const rotSel = '.photo-snowflake[data-photo-id="fall"] .photo-snowflake__rot';
+        ok(degOf(layer.querySelector(rotSel)) !== 0, 'snowflake slowly rotates while falling');
+        for (let i = 0; i < 4; i++) step(100);
+        const p2 = snow.getState().items[0];
+        const speedOld = (p2.y - p1.y) / 0.4;
+        ok(speedOld >= 16 && speedOld <= 38, 'fall speed stays in 16..38 px/s (got ' + speedOld + ')');
+        snow.setPointer(p2.x, p2.y);
+        let st = snow.getState();
+        eq(st.hoveredId, 'fall', 'hover opens the falling snowflake');
+        const opened = st.items[0];
+        eq(degOf(layer.querySelector(rotSel)), 0, 'rotation reset to 0 when opened');
+        for (let i = 0; i < 5; i++) step(100);
+        const paused = snow.getState().items[0];
+        eq(paused.x, opened.x, 'paused x does not drift');
+        eq(paused.y, opened.y, 'paused y does not fall');
+        eq(degOf(layer.querySelector(rotSel)), 0, 'paused rotation stays at 0');
+        snow.setPointer(opened.x, opened.y + 200);
+        st = snow.getState();
+        eq(st.hoveredId, null, 'moving outside the open radius closes it');
+        eq(st.items[0].size, p0.size, 'closing shrinks back to the base size');
+        const atLeave = st.items[0];
+        eq(atLeave.x, opened.x, 'x does not jump on leave');
+        eq(atLeave.y, opened.y, 'y does not jump on leave');
+        ok(rafQ.length >= 1, 'resuming schedules animation frames again');
+        step(100);
+        step(100);
+        const resumed = snow.getState().items[0];
+        ok(resumed.y > opened.y && resumed.y - opened.y < 4, 'resumes falling from the paused position');
+        ok(Math.abs(resumed.x - opened.x) < 3, 'resumes sway from the current position without a snap');
+        let prev = resumed;
+        let respawned = null;
+        for (let i = 0; i < 700 && !respawned; i++) {
+          step(100);
+          const cur = snow.getState().items[0];
+          if (cur.y < 0 && prev.y >= 0) respawned = { prev, cur };
+          else { ok(cur.y > prev.y, 'falls monotonically between respawns'); prev = cur; }
+        }
+        ok(respawned, 'snowflake leaving the bottom respawns');
+        ok(respawned.prev.y > 780, 'respawn happens only after leaving the bottom (prev y=' + respawned.prev.y + ')');
+        ok(respawned.cur.y < 0, 'respawned snowflake starts above the top');
+        ok(Math.abs(respawned.cur.x - respawned.prev.x) > 1, 'respawn picks a new x');
+        const r0 = respawned.cur;
+        for (let i = 0; i < 5; i++) step(100);
+        const r1 = snow.getState().items[0];
+        const speedNew = (r1.y - r0.y) / 0.5;
+        ok(speedNew >= 16 && speedNew <= 38, 'respawned speed stays in 16..38 px/s (got ' + speedNew + ')');
+        ok(Math.abs(speedNew - speedOld) > 1e-6, 'respawn picks a new speed');
+        snow.setPhotos([]);
+        advance = false;
+        step(16);
+        eq(rafQ.length, 0, 'animation loop stops when no snowflakes remain');
+      }
+    } finally {
+      Math.random = origRandom;
+      fw.Image = OrigImage;
+      fw.requestAnimationFrame = OrigRAF;
+      frame.remove();
+    }
+  })()`);
 }
 
 try {
