@@ -4,6 +4,7 @@ import { createEngine } from './engine.js';
 import { PARTICLE_COUNT, FORMATION_META, buildFormations, rasterizeTextSamples } from './formations.js';
 import { WaveDetector } from './gestures.js';
 import { HandsController, handLabelText, HAND_CONNECTIONS } from './hands.js';
+import { createAudio } from './audio.js';
 
 const FORM_NAMES = FORMATION_META.map((m) => m.id);
 const FORM_LABELS = FORMATION_META.map((m) => m.label);
@@ -121,6 +122,7 @@ async function boot() {
   let entered = false;
   let hintHidden = initialNoHint;
   let hintTimer = 0, toastTimer = 0, wheelLock = 0, lastGlowToast = -1e9;
+  let audioBloomTimer = 0, audioSettleTimer = 0, lastGlowOn = false;
   let lastMoveX = null, lastMoveY = null;
   const glowSources = { mouse: false, space: false, camera: false, hostPointer: false, hostCommand: false };
   let lastPointerSource = null;
@@ -130,10 +132,47 @@ async function boot() {
   const cameraState = { status: 'off', reason: null, ready: false, running: false, label: 'No hand', score: 0, frameCount: 0 };
   let skeletonFrames = 0;
   let hands = null;
+  let audio = null;
   let pendingCameraEnter = false;
 
   const glowOn = () => Object.values(glowSources).some(Boolean);
-  const syncGlow = () => engine.setGlow(glowOn());
+  function syncGlow() {
+    const on = glowOn();
+    engine.setGlow(on);
+    if (on !== lastGlowOn) {
+      lastGlowOn = on;
+      if (audio) audio.glow(on);
+    }
+  }
+
+  function refreshAudioState() {
+    if (audio) Object.assign(audioState, audio.getState());
+    els.soundBtn.setAttribute('aria-pressed', String(audioState.enabled));
+    els.soundBtn.title = audioState.enabled ? 'Mute sound (M)' : 'Sound (M)';
+  }
+
+  async function setAudioEnabled(want) {
+    if (!audio) return false;
+    let actual = false;
+    try { actual = await audio.setEnabled(!!want); } catch (_) { actual = false; }
+    refreshAudioState();
+    if (!!want && !actual) showToast('Sound is unavailable right now');
+    return actual;
+  }
+
+  function toggleSound() {
+    if (!audio) return;
+    setAudioEnabled(!audio.getState().enabled);
+  }
+
+  function cueFormationAudio(index) {
+    if (!audio) return;
+    audio.transform('gather');
+    clearTimeout(audioBloomTimer);
+    clearTimeout(audioSettleTimer);
+    audioBloomTimer = setTimeout(() => { if (audio) audio.transform('bloom'); }, 320);
+    audioSettleTimer = setTimeout(() => { if (audio) audio.formationSettled(index); }, 2100);
+  }
 
   function applyFormationUI(index) {
     document.body.dataset.formation = FORM_NAMES[index];
@@ -166,12 +205,14 @@ async function boot() {
 
   function triggerGust(dir = 1, { toast = true } = {}) {
     engine.gust(dir);
+    if (audio) audio.gust();
     if (toast) showToast('A gust of stardust');
   }
 
   function nextFormation(via = 'ui') {
     const next = engine.transform();
     applyFormationUI(next);
+    cueFormationAudio(next);
     showToast(FORM_LABELS[next]);
     return next;
   }
@@ -180,6 +221,7 @@ async function boot() {
     index = ((index % 4) + 4) % 4;
     engine.setFormation(index);
     applyFormationUI(index);
+    cueFormationAudio(index);
     showToast(FORM_LABELS[index]);
     return index;
   }
@@ -274,6 +316,7 @@ async function boot() {
       if (pendingCameraEnter) {
         pendingCameraEnter = false;
         enterScene({ instant: false });
+        setAudioEnabled(els.musicCheck.checked);
       } else if (entered) {
         showToast('Hand tracking active');
       }
@@ -319,6 +362,7 @@ async function boot() {
     els.introError.textContent = '';
     if (hands.getState().status === 'active') {
       enterScene({ instant: false });
+      setAudioEnabled(els.musicCheck.checked);
       return;
     }
     pendingCameraEnter = true;
@@ -448,6 +492,7 @@ async function boot() {
     if (interactive) return;
     if (k === 'g' || k === 'G') { triggerGust(1); return; }
     if (k === 'c' || k === 'C') { toggleCamera(); return; }
+    if (k === 'm' || k === 'M') { toggleSound(); return; }
     if (k === 'n' || k === 'N' || k === 'x' || k === 'X') { nextFormation('key'); return; }
     if (k >= '1' && k <= '4') { goToFormation(Number(k) - 1, 'key'); return; }
     const dirs = {
@@ -474,9 +519,13 @@ async function boot() {
     }
   });
 
-  els.enterBtn.addEventListener('click', () => enterScene({ instant: false }));
+  els.enterBtn.addEventListener('click', async () => {
+    enterScene({ instant: false });
+    await setAudioEnabled(els.musicCheck.checked);
+  });
   els.handBtn.addEventListener('click', enableCameraForEntry);
   els.camBtn.addEventListener('click', () => { toggleCamera(); els.camBtn.blur(); });
+  els.soundBtn.addEventListener('click', () => { toggleSound(); els.soundBtn.blur(); });
   for (const pill of els.pills) {
     pill.addEventListener('click', () => {
       goToFormation(Number(pill.dataset.formation), 'pill');
@@ -494,6 +543,8 @@ async function boot() {
       onSignals: onHandSignals,
       onFrame: onHandFrame,
     });
+    audio = createAudio();
+    refreshAudioState();
   }
 
   // --------------------------------------------------------------- initial UI
@@ -517,7 +568,7 @@ async function boot() {
         formationLabel: FORM_LABELS[s.formationIndex],
         webgl: s.webgl || 'webgl2',
         reducedMotion,
-        audio: { ...audioState },
+        audio: audio ? { ...audioState, ...audio.getState() } : { ...audioState },
         camera: hands ? { ...cameraState, ...hands.getState() } : { ...cameraState },
         skeletonFrames,
       };

@@ -92,6 +92,26 @@ async function run() {
     await waitFor('entered', () => cdp.evaluate("document.body.dataset.entered === 'true'"), { timeoutMs: 4000 });
     await sleep(950);
     assert.equal(await cdp.evaluate("getComputedStyle(document.querySelector('#intro')).visibility"), 'hidden');
+
+    // Audio: entering with "Play music" checked starts the local synthesized soundscape.
+    await waitFor('audio enabled after Enter', async () => (await state()).audio.enabled === true, { timeoutMs: 5000, intervalMs: 80 });
+    let audio = (await state()).audio;
+    assert.ok(['running', 'suspended'].includes(audio.contextState), `audio context state: ${audio.contextState}`);
+    console.log(`  audio after Enter: enabled=${audio.enabled}, context=${audio.contextState}`);
+    // Toolbar sound button toggles off and back on.
+    await clickSel('#soundBtn');
+    await waitFor('audio off via toolbar', async () => (await state()).audio.enabled === false, { timeoutMs: 4000, intervalMs: 80 });
+    await clickSel('#soundBtn');
+    await waitFor('audio on via toolbar', async () => (await state()).audio.enabled === true, { timeoutMs: 4000, intervalMs: 80 });
+    // Keyboard M toggles off and back on.
+    const pressKey = async (key) => {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: 'Key' + key.toUpperCase(), windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0) });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: 'Key' + key.toUpperCase(), windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0) });
+    };
+    await pressKey('m');
+    await waitFor('audio off via M', async () => (await state()).audio.enabled === false, { timeoutMs: 4000, intervalMs: 80 });
+    await pressKey('m');
+    await waitFor('audio on via M', async () => (await state()).audio.enabled === true, { timeoutMs: 4000, intervalMs: 80 });
     await shot('02-entered.png');
 
     // Formation pills via real clicks + gather/bloom settle + captures.
