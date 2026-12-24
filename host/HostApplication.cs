@@ -2,6 +2,7 @@ using System.Drawing.Drawing2D;
 using System.Reflection;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Win32;
 
 namespace AuroraWish;
 
@@ -34,6 +35,7 @@ internal sealed class HostApplication : ApplicationContext
     private readonly EventWaitHandle _showPreviewEvent;
     private readonly EventWaitHandle _stopEvent;
     private readonly bool _openPreviewOnStart;
+    private readonly bool _autostart;
 
     private readonly System.Windows.Forms.Timer _startTimer = new() { Interval = 20 };
     private readonly System.Windows.Forms.Timer _pumpTimer = new() { Interval = 80 };
@@ -48,6 +50,7 @@ internal sealed class HostApplication : ApplicationContext
     private ContextMenuStrip? _menu;
     private ToolStripMenuItem? _cameraItem;
     private ToolStripMenuItem? _soundItem;
+    private ToolStripMenuItem? _autostartItem;
     private Icon? _trayIcon;
 
     private bool _shuttingDown;
@@ -75,11 +78,12 @@ internal sealed class HostApplication : ApplicationContext
 
     public int ExitCode { get; private set; }
 
-    public HostApplication(EventWaitHandle showPreviewEvent, EventWaitHandle stopEvent, bool openPreviewOnStart)
+    public HostApplication(EventWaitHandle showPreviewEvent, EventWaitHandle stopEvent, bool openPreviewOnStart, bool autostart)
     {
         _showPreviewEvent = showPreviewEvent;
         _stopEvent = stopEvent;
         _openPreviewOnStart = openPreviewOnStart;
+        _autostart = autostart;
 
         var dataRootOverride = Environment.GetEnvironmentVariable("AURORA_WISH_DATA_DIR");
         _dataDir = string.IsNullOrWhiteSpace(dataRootOverride)
@@ -173,7 +177,7 @@ internal sealed class HostApplication : ApplicationContext
 
     private async Task InitializeAsync()
     {
-        Log($"Starting host pid={Environment.ProcessId} openPreview={_openPreviewOnStart}");
+        Log($"Starting host pid={Environment.ProcessId} openPreview={_openPreviewOnStart} autostart={_autostart}");
         _tray = CreateTray();
         UpdateTrayChecks();
 
@@ -188,7 +192,7 @@ internal sealed class HostApplication : ApplicationContext
         await _desktop.InitializeAsync(_wallpaperEnv, $"https://{VirtualHost}/index.html?mode=wallpaper", ConfigureCore);
         if (_openPreviewOnStart) _previewRequested = true;
         Log("Wallpaper WebView initialized; waiting for page ready");
-        ShowBalloon("Aurora Wish", "Aurora Wish is alive — click the tray icon for Preview & Controls.");
+        if (!_autostart) ShowBalloon("Aurora Wish", "Aurora Wish is alive — click the tray icon for Preview & Controls.");
         WriteStatus();
     }
 
@@ -255,11 +259,13 @@ internal sealed class HostApplication : ApplicationContext
         _cameraItem.Click += (_, _) => RouteCamera(!_cameraEnabled, true);
         _soundItem = new ToolStripMenuItem("Sound");
         _soundItem.Click += (_, _) => RouteSound(!_soundEnabled);
+        _autostartItem = new ToolStripMenuItem("Start with Windows");
+        _autostartItem.Click += (_, _) => SetAutostart(!IsAutostartEnabled());
         var exitItem = new ToolStripMenuItem("Exit");
         exitItem.Click += (_, _) => Shutdown();
         menu.Items.AddRange(new ToolStripItem[]
         {
-            openItem, nextItem, addPhotosItem, new ToolStripSeparator(), _cameraItem, _soundItem, new ToolStripSeparator(), exitItem,
+            openItem, nextItem, addPhotosItem, new ToolStripSeparator(), _cameraItem, _soundItem, _autostartItem, new ToolStripSeparator(), exitItem,
         });
         _menu = menu;
 
@@ -308,12 +314,49 @@ internal sealed class HostApplication : ApplicationContext
     {
         if (_cameraItem != null) _cameraItem.Checked = _cameraEnabled;
         if (_soundItem != null) _soundItem.Checked = _soundEnabled;
+        if (_autostartItem != null) _autostartItem.Checked = IsAutostartEnabled();
     }
 
     private void ShowBalloon(string title, string text)
     {
         if (_shuttingDown || _tray == null) return;
         try { _tray.ShowBalloonTip(3500, title, text, ToolTipIcon.Info); } catch { /* ignore */ }
+    }
+
+    // ------------------------------------------------------------- autostart
+    private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string RunValueName = "AuroraWish";
+
+    private static string AutostartCommand()
+    {
+        var exe = Environment.ProcessPath ?? Application.ExecutablePath;
+        return $"\"{exe}\" --autostart";
+    }
+
+    private static bool IsAutostartEnabled()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false);
+            var stored = key?.GetValue(RunValueName) as string;
+            return string.Equals(stored?.Trim(), AutostartCommand(), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    private void SetAutostart(bool enabled)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath);
+            if (enabled) key.SetValue(RunValueName, AutostartCommand(), RegistryValueKind.String);
+            else key.DeleteValue(RunValueName, false);
+        }
+        catch (Exception ex) { Log("Autostart update failed: " + ex.Message); }
+        UpdateTrayChecks();
+        WriteStatus();
+        var active = IsAutostartEnabled();
+        ShowBalloon("Aurora Wish", active ? "Aurora Wish will start with Windows." : "Aurora Wish won't start with Windows.");
     }
 
     private void DisposeTray()
@@ -1009,6 +1052,7 @@ internal sealed class HostApplication : ApplicationContext
                 camera = _cameraStatus,
                 cameraReason = _cameraReason,
                 sound = _soundEnabled,
+                autostart = IsAutostartEnabled(),
                 previewOpen = _previewOpen,
                 previewReady = _previewOpen && _previewReady,
                 engineError = _engineError,

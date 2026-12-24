@@ -87,6 +87,20 @@ function Stop-AllHosts {
   foreach ($p in (Get-HostProcesses)) { try { $p.Kill(); $p.WaitForExit(3000) | Out-Null } catch {} }
   Start-Sleep -Milliseconds 250
 }
+
+# Regression guard: the host must never touch HKCU Run AuroraWish on its own.
+$runKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Run'
+$runValueName = 'AuroraWish'
+function Get-AuroraRunFingerprint {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKeyPath, $false)
+  if ($null -eq $key) { return '<Run key absent>' }
+  try {
+    if ($key.GetValueNames() -notcontains $runValueName) { return '<absent>' }
+    $kind = $key.GetValueKind($runValueName)
+    $value = $key.GetValue($runValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    return "$kind|$value"
+  } finally { $key.Dispose() }
+}
 function Send-Mouse([uint32]$flags) { [AuroraSmokeNative]::mouse_event($flags, 0, 0, 0, [UIntPtr]::Zero) }
 function Show-Desktop { (New-Object -ComObject Shell.Application).MinimizeAll() }
 function Restore-DesktopWindows { (New-Object -ComObject Shell.Application).UndoMinimizeALL() }
@@ -109,7 +123,9 @@ function Save-Screen([string]$name) {
 $hostProc = $null
 $p2 = $null
 $desktopVisible = $false
+$runBefore = $null
 try {
+  $runBefore = Get-AuroraRunFingerprint
   Stop-AllHosts
   if (Test-Path -LiteralPath $dataDir) { Remove-Item -LiteralPath $dataDir -Recurse -Force }
 
@@ -283,6 +299,10 @@ try {
   if ((Get-HostProcesses).Count -ne 0) { throw 'Stray AuroraWish process remains after --stop' }
   Write-Step '--stop terminated host cleanly: OK'
 
+  $runAfter = Get-AuroraRunFingerprint
+  if ($runAfter -cne $runBefore) { throw "host-smoke: HKCU Run AuroraWish changed during host run (before=$runBefore after=$runAfter)" }
+  Write-Step 'HKCU Run AuroraWish unchanged by host run: OK'
+
   if (-not $ShellOnly) {
     Start-Sleep -Milliseconds 500
     Save-Screen 'desktop-restored.png' | Out-Null
@@ -290,11 +310,6 @@ try {
     $desktopVisible = $false
     Start-Sleep -Milliseconds 450
 
-    $run = Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
-    if ($null -ne $run) {
-      $badRun = @($run.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' -and ([string]$_.Value) -match 'ChristmasWallpaper|AuroraWish' })
-      if ($badRun.Count -gt 0) { throw "Unexpected Run registry entry: $($badRun[0].Name)" }
-    }
     $startupDirs = @([Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('CommonStartup'))
     foreach ($dir in $startupDirs) {
       if ($dir -and (Test-Path -LiteralPath $dir)) {
@@ -302,7 +317,7 @@ try {
         if ($badLnk.Count -gt 0) { throw "Unexpected Startup shortcut: $($badLnk[0].FullName)" }
       }
     }
-    Write-Step 'no Run registry entry or Startup shortcut created: OK'
+    Write-Step 'no Startup shortcut created: OK'
     Write-Host 'host-smoke: PASS (full desktop mode)'
   } else {
     Write-Host 'host-smoke (shell): PASS'

@@ -14,11 +14,13 @@ internal static class Program
         Application.SetCompatibleTextRenderingDefault(false);
 
         var preview = false;
+        var autostart = false;
         var stop = false;
         foreach (var arg in args)
         {
             if (arg.Equals("--stop", StringComparison.OrdinalIgnoreCase)) stop = true;
             else if (arg.Equals("--preview", StringComparison.OrdinalIgnoreCase)) preview = true;
+            else if (arg.Equals("--autostart", StringComparison.OrdinalIgnoreCase)) autostart = true;
         }
 
         if (stop)
@@ -51,7 +53,7 @@ internal static class Program
 
         try
         {
-            using var app = new HostApplication(showPreviewEvent, stopEvent, preview);
+            using var app = new HostApplication(showPreviewEvent, stopEvent, preview && !autostart, autostart);
             Application.Run(app);
             return app.ExitCode;
         }
