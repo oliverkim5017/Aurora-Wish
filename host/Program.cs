@@ -39,12 +39,15 @@ internal static class Program
         using var mutex = new Mutex(true, MutexName, out createdNew);
         if (!createdNew)
         {
-            try
+            if (!autostart)
             {
-                using var showEvent = EventWaitHandle.OpenExisting(ShowPreviewEventName);
-                showEvent.Set();
+                try
+                {
+                    using var showEvent = EventWaitHandle.OpenExisting(ShowPreviewEventName);
+                    showEvent.Set();
+                }
+                catch (Exception) { /* host is starting or exiting */ }
             }
-            catch (Exception) { /* host is starting or exiting */ }
             return 0;
         }
 

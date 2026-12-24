@@ -83,11 +83,21 @@ function Assert-Bool($actual, [bool]$expected, [string]$what) {
     throw "${what}: expected $expected, got $shown"
   }
 }
+function Wait-ForPreviewLeak([int]$ownerPid, [int]$seconds, [string]$what) {
+  $deadline = (Get-Date).AddSeconds($seconds)
+  do {
+    $cur = Read-Status
+    if ($null -eq $cur -or $cur.pid -ne $ownerPid) { throw "Running host pid changed after $what" }
+    if ($cur.previewOpen -eq $true -or $cur.previewReady -eq $true) { throw "$what opened preview in running host pid=$ownerPid" }
+    Start-Sleep -Milliseconds 100
+  } while ((Get-Date) -lt $deadline)
+}
 
 # ------------------------------------------------------------------ run
 $hostProc = $null
 $originalRun = $null
 $restoreRun = $false
+$exitCode = 0
 try {
   # Back up any existing Run value before touching the registry.
   $originalRun = Get-RunEntry
@@ -133,12 +143,31 @@ try {
   Stop-Host $hostProc
   $hostProc = $null
 
+  # Phase 4: duplicate autostart launches must stay silent in the already-running host.
+  Set-RunValue $expectedCommand
+  $hostProc = Start-Process -FilePath $ExePath -ArgumentList '--autostart' -PassThru
+  $st = Wait-Status 'status before duplicate autostart launches' $hostProc { param($s) $s.wallpaperReady -eq $true }
+  Assert-Bool $st.previewOpen $false 'before duplicate autostart launches: previewOpen'
+  $firstPid = [int]$st.pid
+  foreach ($dupArgs in @('--autostart', '--preview --autostart')) {
+    $dup = Start-Process -FilePath $ExePath -ArgumentList $dupArgs -PassThru -Wait
+    if ($dup.ExitCode -ne 0) { throw "duplicate '$dupArgs' exited with $($dup.ExitCode)" }
+    Wait-ForPreviewLeak $firstPid 8 "duplicate '$dupArgs'"
+    if ($hostProc.HasExited) { throw "Running host exited after duplicate '$dupArgs'" }
+    $cur = Read-Status
+    if ($null -eq $cur -or $cur.pid -ne $firstPid) { throw "Running host pid changed after duplicate '$dupArgs'" }
+    Assert-Bool $cur.previewOpen $false "after duplicate '$dupArgs': previewOpen"
+    Assert-Bool $cur.autostart $true "after duplicate '$dupArgs': autostart"
+    Write-Step "phase 4 (duplicate '$dupArgs'): duplicate exit=0, host pid=$firstPid unchanged, previewOpen=False"
+  }
+  Stop-Host $hostProc
+  $hostProc = $null
+
   Write-Host 'autostart-smoke: PASS'
-  exit 0
 }
 catch {
   Write-Host "autostart-smoke: FAIL — $($_.Exception.Message)"
-  exit 1
+  $exitCode = 1
 }
 finally {
   if ($null -ne $hostProc) {
@@ -149,7 +178,8 @@ finally {
       Restore-RunEntry $originalRun
       Write-Step 'restored original HKCU Run AuroraWish value: OK'
     } catch {
-      Write-Host "autostart-smoke: failed to restore HKCU Run value — $($_.Exception.Message)"
+      Write-Host "autostart-smoke: FAIL — could not restore HKCU Run value: $($_.Exception.Message)"
+      $exitCode = 1
     }
   }
   if ($null -eq $previousDataDir) { Remove-Item Env:AURORA_WISH_DATA_DIR -ErrorAction SilentlyContinue }
@@ -159,3 +189,4 @@ finally {
   }
   if (Test-Path -LiteralPath $dataDir) { Write-Host "autostart-smoke: warning — could not remove temp data dir: $dataDir" }
 }
+exit $exitCode
