@@ -3,8 +3,9 @@
 // forwards hand landmarks (and empty-hand clears) from wallpaper to preview.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CDP, sleep, waitFor } from './cdp.mjs';
@@ -12,8 +13,15 @@ import { CDP, sleep, waitFor } from './cdp.mjs';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const APP_EXE = join(ROOT, 'app', 'AuroraWish.exe');
 const DEV_EXE = join(ROOT, 'host', 'bin', 'Release', 'net8.0-windows', 'win-x64', 'AuroraWish.exe');
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n0sAAAAASUVORK5CYII=',
+  'base64',
+);
 const EXE = process.env.AURORA_EXE || (existsSync(APP_EXE) ? APP_EXE : DEV_EXE);
-const DATA_DIR = process.env.AURORA_WISH_DATA_DIR || join(process.env.LOCALAPPDATA, 'AuroraWish');
+// Without an explicit AURORA_WISH_DATA_DIR this run owns a fresh temp dir and removes it in finally.
+// A caller-provided AURORA_WISH_DATA_DIR is used as-is and never removed here.
+const PROVIDED_DATA_DIR = process.env.AURORA_WISH_DATA_DIR || '';
+const DATA_DIR = PROVIDED_DATA_DIR || mkdtempSync(join(tmpdir(), 'AuroraWish-relay-'));
 const STATUS = join(DATA_DIR, 'status.json');
 
 function freePort() {
@@ -34,6 +42,10 @@ async function stopHost() {
     await sleep(100);
   }
 }
+function waitForExit(child, timeoutMs) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return Promise.race([new Promise((res) => child.once('exit', res)), sleep(timeoutMs)]);
+}
 async function fetchTarget(port, match, timeoutMs = 12000) {
   return waitFor(`CDP target on ${port} matching ${match}`, async () => {
     const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -51,6 +63,10 @@ try {
   if (!existsSync(EXE)) throw new Error('Missing host executable: ' + EXE);
   await stopHost();
   await sleep(350);
+  const photosDir = join(DATA_DIR, 'photos');
+  mkdirSync(photosDir, { recursive: true });
+  writeFileSync(join(photosDir, 'test photo.png'), TINY_PNG);
+  writeFileSync(join(photosDir, 'notes.txt'), 'not an image\n');
   const debugWallPort = await freePort();
   let debugPreviewPort = await freePort();
   while (debugPreviewPort === debugWallPort) debugPreviewPort = await freePort();
@@ -70,6 +86,14 @@ try {
   }, { timeoutMs: 30000, intervalMs: 200 });
   const st = readStatus();
   console.log(`  host pid=${st.pid} attached=${st.attached} previewReady=${st.previewReady}`);
+  const photoStatus = await waitFor('status.photoCount === 1 for the seeded photo (notes.txt ignored)', () => {
+    const s = readStatus();
+    if (!s || s.pid !== host.pid) return null;
+    if (s.photoCount === undefined) throw new Error('photoCount is undefined in status.json');
+    return s.photoCount === 1 ? s : null;
+  }, { timeoutMs: 5000, intervalMs: 100 });
+  assert.equal(photoStatus.photoCount, 1, 'seeded test photo.png is counted and notes.txt is not');
+  console.log(`  photo store: photoCount=${photoStatus.photoCount} (test photo.png counted, notes.txt ignored)`);
   const webDir = join(DATA_DIR, 'web');
   const webBuild = existsSync(webDir) ? readdirSync(webDir).find((id) => existsSync(join(webDir, id, 'index.html'))) : null;
   assert.ok(webBuild, `embedded web assets must be extracted under ${webDir}`);
@@ -138,7 +162,17 @@ try {
 } finally {
   try { wallCdp?.close(); } catch (_) {}
   try { prevCdp?.close(); } catch (_) {}
-  await stopHost();
-  if (host) { try { host.kill(); } catch (_) {} await sleep(300); }
+  try {
+    await stopHost();
+    if (host) {
+      try { host.kill(); } catch (_) {}
+      await waitForExit(host, 5000);
+      await sleep(300);
+    }
+  } finally {
+    if (!PROVIDED_DATA_DIR) {
+      try { rmSync(DATA_DIR, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch (_) {}
+    }
+  }
 }
 if (!process.exitCode) console.log('host-relay-smoke: PASS');

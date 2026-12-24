@@ -12,7 +12,15 @@ namespace AuroraWish;
 internal sealed class HostApplication : ApplicationContext
 {
     private const string VirtualHost = "christmas.local";
+    private const long MaxPhotoBytes = 30L * 1024 * 1024;
+    private const int MaxPhotos = 60;
     private static readonly string[] CameraStatuses = { "starting", "active", "off", "unavailable" };
+    private static readonly HashSet<string> PhotoExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp",
+    };
+
+    private sealed record PhotoInfo(string Id, string Name, string Url);
 
     private readonly object _ioLock = new();
     private readonly string _dataDir;
@@ -62,6 +70,8 @@ internal sealed class HostApplication : ApplicationContext
     private long _transforms;
     private bool _pointerOnDesktop;
     private string _lastInputEvent = "";
+    private List<PhotoInfo> _photos = new();
+    private bool _photoDialogOpen;
 
     public int ExitCode { get; private set; }
 
@@ -88,6 +98,7 @@ internal sealed class HostApplication : ApplicationContext
         Directory.CreateDirectory(_previewUdf);
         Directory.CreateDirectory(_photosDir);
         ExtractWebAssets();
+        LoadPhotos();
 
         _startTimer.Tick += OnStartTimer;
         _pumpTimer.Tick += OnPumpTick;
@@ -198,6 +209,7 @@ internal sealed class HostApplication : ApplicationContext
     private void ConfigureCore(CoreWebView2 core)
     {
         core.SetVirtualHostNameToFolderMapping(VirtualHost, _webRoot, CoreWebView2HostResourceAccessKind.DenyCors);
+        core.SetVirtualHostNameToFolderMapping("photos.local", _photosDir, CoreWebView2HostResourceAccessKind.DenyCors);
         var s = core.Settings;
         s.AreDefaultContextMenusEnabled = false;
         s.AreDevToolsEnabled = false;
@@ -237,6 +249,8 @@ internal sealed class HostApplication : ApplicationContext
         openItem.Click += (_, _) => { if (_preview != null) FocusPreview(); else { _previewRequested = true; if (_wallpaperReady) OpenPreview(); } };
         var nextItem = new ToolStripMenuItem("Next sculpture");
         nextItem.Click += (_, _) => SendWallpaper("{\"type\":\"transform\"}");
+        var addPhotosItem = new ToolStripMenuItem("Add photos...");
+        addPhotosItem.Click += (_, _) => AddPhotosFromDialog();
         _cameraItem = new ToolStripMenuItem("Hand gestures (camera)");
         _cameraItem.Click += (_, _) => RouteCamera(!_cameraEnabled, true);
         _soundItem = new ToolStripMenuItem("Sound");
@@ -245,7 +259,7 @@ internal sealed class HostApplication : ApplicationContext
         exitItem.Click += (_, _) => Shutdown();
         menu.Items.AddRange(new ToolStripItem[]
         {
-            openItem, nextItem, new ToolStripSeparator(), _cameraItem, _soundItem, new ToolStripSeparator(), exitItem,
+            openItem, nextItem, addPhotosItem, new ToolStripSeparator(), _cameraItem, _soundItem, new ToolStripSeparator(), exitItem,
         });
         _menu = menu;
 
@@ -555,6 +569,7 @@ internal sealed class HostApplication : ApplicationContext
             SendWallpaper("{\"type\":\"setPreviewOpen\",\"open\":true}");
             PushState();
         }
+        SendPhotos();
         WriteStatus();
         if (_previewRequested && _preview == null) OpenPreview();
         else if (_preview != null && _previewReady) PushState();
@@ -751,6 +766,7 @@ internal sealed class HostApplication : ApplicationContext
                 Log("Preview page ready");
                 SendWallpaper("{\"type\":\"setPreviewOpen\",\"open\":true}");
                 PushState();
+                SendPhotos();
                 WriteStatus();
                 return;
             }
@@ -789,6 +805,9 @@ internal sealed class HostApplication : ApplicationContext
                     if (root.TryGetProperty("on", out var gp) && gp.ValueKind is JsonValueKind.True or JsonValueKind.False)
                         SendWallpaper("{\"type\":\"glow\",\"on\":" + (gp.GetBoolean() ? "true" : "false") + "}");
                     break;
+                case "addPhotos":
+                    AddPhotosFromDialog();
+                    break;
                 default:
                     break;
             }
@@ -821,6 +840,141 @@ internal sealed class HostApplication : ApplicationContext
         if (_preview != null && _previewReady) _preview.SendJson(BuildHostStateJson());
     }
 
+    // ---------------------------------------------------------------- photos
+    private void LoadPhotos()
+    {
+        try
+        {
+            var loaded = Directory.EnumerateFiles(_photosDir)
+                .Where(f => PhotoExtensions.Contains(Path.GetExtension(f)))
+                .OrderBy(f => File.GetCreationTimeUtc(f))
+                .ThenBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
+                .Select(f =>
+                {
+                    var fileName = Path.GetFileName(f) ?? "";
+                    return new PhotoInfo(fileName, Path.GetFileNameWithoutExtension(fileName) ?? "", "https://photos.local/" + Uri.EscapeDataString(fileName));
+                })
+                .ToList();
+            _photos = loaded;
+        }
+        catch (Exception ex)
+        {
+            Log("Could not list photos: " + ex.Message);
+        }
+    }
+
+    private string PhotosJson() => JsonSerializer.Serialize(new
+    {
+        type = "photos",
+        photos = _photos.Select(p => new { id = p.Id, name = p.Name, url = p.Url }),
+    });
+
+    private void SendPhotos()
+    {
+        var json = PhotosJson();
+        SendWallpaper(json);
+        if (_preview != null && _previewReady) _preview.SendJson(json);
+    }
+
+    private void AddPhotosFromDialog()
+    {
+        if (_photoDialogOpen) return;
+        _photoDialogOpen = true;
+        try
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Filter = "Images|*.jpg;*.jpeg;*.png;*.webp;*.gif;*.bmp",
+                Title = "Add photos to Aurora Wish",
+                Multiselect = true,
+            };
+            var added = 0;
+            var skipped = 0;
+            if (dialog.ShowDialog() == DialogResult.OK)
+            {
+                foreach (var source in dialog.FileNames)
+                {
+                    var sourceName = Path.GetFileName(source) ?? "";
+                    try
+                    {
+                        if (!PhotoExtensions.Contains(Path.GetExtension(source)))
+                        {
+                            skipped++;
+                            Log("Skipped photo (unsupported type): " + sourceName);
+                            continue;
+                        }
+                        var info = new FileInfo(source);
+                        if (!info.Exists)
+                        {
+                            skipped++;
+                            Log("Skipped photo (missing): " + sourceName);
+                            continue;
+                        }
+                        if (info.Length > MaxPhotoBytes)
+                        {
+                            skipped++;
+                            Log("Skipped photo (larger than 30 MB): " + sourceName);
+                            continue;
+                        }
+                        if (_photos.Count + added >= MaxPhotos)
+                        {
+                            skipped++;
+                            Log("Skipped photo (60-photo limit reached): " + sourceName);
+                            continue;
+                        }
+                        File.Copy(source, UniquePhotoPath(sourceName), overwrite: false);
+                        added++;
+                    }
+                    catch (Exception ex)
+                    {
+                        skipped++;
+                        Log($"Could not add photo '{sourceName}': {ex.Message}");
+                    }
+                }
+            }
+            LoadPhotos();
+            SendPhotos();
+            WriteStatus();
+            if (added > 0 || skipped > 0)
+            {
+                var message = PhotoNoticeMessage(added, skipped);
+                if (_preview != null && _previewReady)
+                    _preview.SendJson(JsonSerializer.Serialize(new { type = "photoNotice", message }));
+                else if (skipped > 0)
+                    ShowBalloon("Aurora Wish", message);
+            }
+        }
+        finally
+        {
+            _photoDialogOpen = false;
+        }
+    }
+
+    private string UniquePhotoPath(string sourceName)
+    {
+        var baseName = Path.GetFileNameWithoutExtension(sourceName) ?? "";
+        var invalid = Path.GetInvalidFileNameChars();
+        var safeName = new string(baseName.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.', ' ');
+        if (safeName.Length == 0) safeName = "photo";
+        var extension = Path.GetExtension(sourceName);
+        for (var n = 1; ; n++)
+        {
+            var candidate = n == 1 ? safeName + extension : $"{safeName}-{n}{extension}";
+            var path = Path.Combine(_photosDir, candidate);
+            if (!File.Exists(path)) return path;
+        }
+    }
+
+    private static string PhotoNoticeMessage(int added, int skipped)
+    {
+        var message = added > 0
+            ? (added == 1 ? "Added 1 photo." : $"Added {added} photos.")
+            : "No photos added.";
+        if (skipped > 0)
+            message += skipped == 1 ? " 1 file was skipped." : $" {skipped} files were skipped.";
+        return message;
+    }
+
     // ------------------------------------------------------------- diagnostics
     private void Log(string message)
     {
@@ -851,6 +1005,7 @@ internal sealed class HostApplication : ApplicationContext
                 pointerOnDesktop = _pointerOnDesktop,
                 lastInputEvent = _lastInputEvent,
                 formation = _formation,
+                photoCount = _photos.Count,
                 camera = _cameraStatus,
                 cameraReason = _cameraReason,
                 sound = _soundEnabled,
