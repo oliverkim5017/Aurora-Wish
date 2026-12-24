@@ -294,10 +294,28 @@ try {
   # ---- Phase 3: clean stop, restored desktop (full), no autostart traces
   $stopProc = Start-Process -FilePath $ExePath -ArgumentList '--stop' -PassThru -Wait
   if ($stopProc.ExitCode -ne 0) { throw "--stop exited with $($stopProc.ExitCode)" }
-  $gone = $hostProc.WaitForExit(12000)
-  if (-not $gone) { throw 'Host did not exit after --stop' }
-  if ((Get-HostProcesses).Count -ne 0) { throw 'Stray AuroraWish process remains after --stop' }
-  Write-Step '--stop terminated host cleanly: OK'
+  # Regression guard: --stop must be synchronous. The host must already be gone when
+  # the helper returns; do not give it any WaitForExit grace here.
+  $hostProc.Refresh()
+  if (-not $hostProc.HasExited) { throw '--stop returned before the host had exited (asynchronous stop)' }
+  if ($null -ne (Get-Process -Id $hostProc.Id -ErrorAction SilentlyContinue)) { throw 'Host process is still alive immediately after --stop returned' }
+  if ((Get-HostProcesses).Count -ne 0) { throw 'Stray AuroraWish process remains immediately after --stop returned' }
+  Write-Step '--stop waited for host exit (host already gone when helper returned): OK'
+
+  # No host running: --stop must still exit 0 quietly (missing stop event/mutex).
+  $stopAgain = Start-Process -FilePath $ExePath -ArgumentList '--stop' -PassThru
+  if (-not $stopAgain.WaitForExit(5000)) { try { $stopAgain.Kill() } catch {}; throw '--stop with no host running did not return promptly' }
+  if ($stopAgain.ExitCode -ne 0) { throw "--stop with no host running exited with $($stopAgain.ExitCode)" }
+  Write-Step '--stop with no host running exited 0 promptly: OK'
+
+  # A stale stop event with no host must not make --stop hang.
+  $staleStopEvent = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset, 'Local\AuroraWish.Stop')
+  try {
+    $staleStop = Start-Process -FilePath $ExePath -ArgumentList '--stop' -PassThru
+    if (-not $staleStop.WaitForExit(5000)) { try { $staleStop.Kill() } catch {}; throw '--stop hung on a stale stop event with no host' }
+    if ($staleStop.ExitCode -ne 0) { throw "--stop with a stale stop event exited with $($staleStop.ExitCode)" }
+  } finally { $staleStopEvent.Dispose() }
+  Write-Step '--stop with stale stop event and no host exited 0 promptly: OK'
 
   $runAfter = Get-AuroraRunFingerprint
   if ($runAfter -cne $runBefore) { throw "host-smoke: HKCU Run AuroraWish changed during host run (before=$runBefore after=$runAfter)" }

@@ -74,8 +74,10 @@ function Stop-Host($proc) {
   if ($null -eq $proc -or $proc.HasExited) { return }
   $stopProc = Start-Process -FilePath $ExePath -ArgumentList '--stop' -PassThru -Wait
   if ($stopProc.ExitCode -ne 0) { throw "--stop exited with $($stopProc.ExitCode)" }
-  if (-not $proc.WaitForExit(12000)) { throw 'Host did not exit after --stop' }
-  if ((Get-HostProcesses).Count -ne 0) { throw 'Stray host process remains after --stop' }
+  # --stop must be synchronous: no WaitForExit grace after the helper returns.
+  $proc.Refresh()
+  if (-not $proc.HasExited) { throw '--stop returned before the host had exited (asynchronous stop)' }
+  if ((Get-HostProcesses).Count -ne 0) { throw 'Stray host process remains immediately after --stop returned' }
 }
 function Assert-Bool($actual, [bool]$expected, [string]$what) {
   if (-not ($actual -is [bool]) -or $actual -ne $expected) {
