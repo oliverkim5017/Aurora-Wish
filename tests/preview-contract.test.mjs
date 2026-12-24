@@ -57,6 +57,8 @@ async function run() {
   cdp.on('Log.entryAdded', (p) => { if (p.entry.level === 'error') consoleErrors.push(p.entry.text); });
   cdp.on('Network.requestWillBeSent', (p) => requests.push(p.request.url));
   await cdp.send('Network.enable');
+  await cdp.send('DOM.enable');
+  await cdp.send('Accessibility.enable');
   await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: MOCK_HOST });
 
   const outbox = () => cdp.evaluate('window.__hostOutbox || []');
@@ -91,6 +93,13 @@ async function run() {
     };
     return { intro: read('#introAddPhotoBtn'), toolbar: read('#addPhotoBtn') };
   })()`);
+  const addPhotoAccessibleName = async () => {
+    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#addPhotoBtn' });
+    const { nodes } = await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
+    const button = nodes.find((n) => n.role && n.role.value === 'button');
+    return button && button.name ? button.name.value : '';
+  };
 
   try {
     const url = `${server.url}/index.html?mode=preview&hint=0`;
@@ -137,14 +146,34 @@ async function run() {
     await waitFor('overlay hidden after Enter', () => cdp.evaluate("getComputedStyle(document.querySelector('#intro')).visibility === 'hidden'"), { timeoutMs: 2500, intervalMs: 80 });
     assert.deepEqual((await state()).photos, { count: 0, hoveredId: null, items: [] }, 'no photo snowflakes before the host sends photos');
     await waitFor('toolbar Add photo visible after entering', async () => (await addPhotoUi()).toolbar.visible === true, { timeoutMs: 2500, intervalMs: 80 });
+    const beforeToolbarClick = (await outbox()).length;
     await clickSel('#addPhotoBtn');
     await waitFor('addPhotos command from toolbar button', async () => (await outbox()).filter((m) => m && m.type === 'command' && m.action === 'addPhotos').length === 2, { timeoutMs: 3000 });
-    assert.equal(await cdp.evaluate("document.body.dataset.formation"), 'heart', 'Add photo click does not affect formation controls');
+    assert.deepEqual(
+      (await outbox()).slice(beforeToolbarClick),
+      [{ type: 'command', action: 'addPhotos' }],
+      'toolbar Add photo click emits only the addPhotos command',
+    );
+    const toolbarAddPhotoState = await cdp.evaluate(`(() => {
+      const btn = document.querySelector('#addPhotoBtn');
+      return { active: btn.classList.contains('active'), ariaPressed: btn.hasAttribute('aria-pressed') };
+    })()`);
+    assert.equal(toolbarAddPhotoState.active, false, 'toolbar Add photo does not receive the formation active class');
+    assert.equal(toolbarAddPhotoState.ariaPressed, false, 'toolbar Add photo has no formation aria-pressed attribute');
     assert.deepEqual(
       (await outbox()).filter((m) => m && m.type === 'command' && m.action === 'addPhotos'),
       [{ type: 'command', action: 'addPhotos' }, { type: 'command', action: 'addPhotos' }],
       'both add-photo buttons post the exact host command',
     );
+    for (const width of [920, 1000, 1040, 1041]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 800, deviceScaleFactor: 1, mobile: false });
+      await sleep(80);
+      const spanDisplay = await cdp.evaluate("getComputedStyle(document.querySelector('#addPhotoBtn span')).display");
+      assert.equal(spanDisplay, width <= 1040 ? 'none' : 'block', `toolbar Add photo label visibility at ${width}px`);
+      assert.equal(await addPhotoAccessibleName(), 'Add photo', `toolbar Add photo accessible name at ${width}px`);
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+    await sleep(80);
 
     // Photo snowflakes: host `photos` descriptors render as tiny snowflakes that enlarge under a real pointer.
     const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n0sAAAAASUVORK5CYII=';
