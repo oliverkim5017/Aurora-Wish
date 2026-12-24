@@ -124,9 +124,9 @@ Controls** runs it with `--preview`.
   running instance. Closing Preview does **not** stop the wallpaper — use the
   Stop launcher, tray **Exit**, or the uninstaller.
 - **Switch sculpture without opening a window.** Right-click the tray icon and
-  choose **Next sculpture**, or middle-click an empty area of the primary
-  desktop. Both advance one formation in the order Tree → Heart → Snowflake →
-  Greeting → Tree.
+  choose **Next sculpture**, or middle-click anywhere on the primary desktop,
+  including over desktop icons. Both advance one formation in the order
+  Tree → Heart → Snowflake → Greeting → Tree.
 - **Command line.** `--preview` opens Preview on start, `--stop` stops a running
   host and waits for it to exit, and `--autostart` starts silently for the
   Windows sign-in task.
@@ -188,11 +188,14 @@ Controls** runs it with `--preview`.
 | **Move** | Keep a hand in frame; the light follows your index fingertip | Move the mouse; arrow keys / WASD also nudge the orb | Move the cursor over the desktop |
 | **Gust** | Sweep an open palm sideways | Sweep the cursor quickly sideways, or press **G** | Sweep the cursor quickly sideways |
 | **Glow** | Hold an open palm toward the camera | Hold the left mouse button on the scene, or hold **Space** | Hold the left mouse button on the desktop |
-| **Transform** | Hold a closed fist (one change per fist; release and close again) | Double-click the scene, press **N** or **X**, scroll the wheel, or click a formation pill | Middle-click the desktop, or tray → **Next sculpture** |
+| **Transform** | Hold a closed fist (one change per fist; release and close again) | Double-click the scene, press **N** or **X**, scroll the wheel, or click a formation pill | Middle-click the primary desktop, or tray → **Next sculpture** |
 
 Photo snow is hover-only and does not add any click, keyboard, or gesture
-action. While the mouse is over desktop icons, input is not forwarded and
-native icon behavior (selection, double-click to open) stays untouched.
+action. Desktop pointer input is forwarded whenever the root window under the
+cursor is the desktop (`Progman` / `WorkerW`), including over desktop icons:
+hover still enlarges a snowflake, and the other relayed pointer actions work
+there too. The relay only reads input and leaves Windows' native icon selection
+and double-click behavior untouched.
 
 **Preview / browser demo keys:** `Enter` or `Space` enters the scene from the
 title card; `1`–`4` select Tree, Heart, Snowflake, and Greeting directly; `N`
