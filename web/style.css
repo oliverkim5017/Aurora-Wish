@@ -592,6 +592,26 @@ body[data-mode="wallpaper"] .disconnected-banner { display: none !important; }
 body[data-mode="wallpaper"] .title { opacity: 1; transform: translateX(-50%); }
 body[data-mode="wallpaper"][data-formation="greeting"] .title { opacity: 0; transform: translateX(-50%) translateY(10px); }
 body[data-mode="wallpaper"][data-entered="false"] .title { opacity: 1; transform: translateX(-50%); }
+/* In wallpaper mode the scene sits behind real desktop icons, so keep the
+   temporary gesture hint in the icon-free strip at the top centre. */
+body[data-mode="wallpaper"] .hint {
+  left: 50%;
+  top: 26px;
+  bottom: auto;
+  transform: translateX(-50%);
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 6px 18px;
+  max-width: 88vw;
+  padding: 9px 20px 10px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(9, 21, 48, 0.42), rgba(4, 11, 28, 0.34));
+}
+body[data-mode="wallpaper"] .hint.hidden { opacity: 0; transform: translateX(-50%) translateY(-6px); }
+body[data-mode="wallpaper"] .hint-row { gap: 6px; font-size: 10.5px; }
+body[data-mode="wallpaper"] .hint-key { min-width: 0; }
 
 @media (max-width: 1040px) {
   .hand-panel { width: 216px; right: 18px; top: 76px; }

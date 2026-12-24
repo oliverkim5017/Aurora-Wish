@@ -32,6 +32,7 @@ internal sealed class HostApplication : ApplicationContext
 
     private DesktopHost? _desktop;
     private PreviewForm? _preview;
+    private InputRelay? _relay;
     private CoreWebView2Environment? _wallpaperEnv;
     private CoreWebView2Environment? _previewEnv;
     private NotifyIcon? _tray;
@@ -46,6 +47,7 @@ internal sealed class HostApplication : ApplicationContext
     private bool _previewOpen;
     private bool _previewRequested;
     private bool _openingPreview;
+    private bool _attachFailureShown;
     private bool _attached;
     private string _parentClass = "";
     private bool _cameraEnabled = true;
@@ -81,7 +83,7 @@ internal sealed class HostApplication : ApplicationContext
 
         _startTimer.Tick += OnStartTimer;
         _pumpTimer.Tick += OnPumpTick;
-        _statusTimer.Tick += (_, _) => { if (!_shuttingDown) WriteStatus(); };
+        _statusTimer.Tick += OnStatusTimer;
         _startTimer.Start();
         _pumpTimer.Start();
         _statusTimer.Start();
@@ -135,6 +137,9 @@ internal sealed class HostApplication : ApplicationContext
         Log($"Starting host pid={Environment.ProcessId} openPreview={_openPreviewOnStart}");
         _tray = CreateTray();
         UpdateTrayChecks();
+
+        _relay = new InputRelay();
+        _relay.Input += OnRelayInput;
 
         _desktop = new DesktopHost();
         _desktop.MessageReceived += OnWallpaperMessage;
@@ -384,6 +389,7 @@ internal sealed class HostApplication : ApplicationContext
         _shuttingDown = true;
         Log("Shutting down");
         StopTimers();
+        DisposeRelay();
         CleanupPreview(false);
         try { _desktop?.DisposeHost(); } catch { /* ignore */ }
         _desktop = null;
@@ -404,6 +410,7 @@ internal sealed class HostApplication : ApplicationContext
         {
             _shuttingDown = true;
             StopTimers();
+            DisposeRelay();
             CleanupPreview(false);
             try { _desktop?.DisposeHost(); } catch { /* ignore */ }
             _desktop = null;
@@ -413,10 +420,92 @@ internal sealed class HostApplication : ApplicationContext
     }
 
     // -------------------------------------------------------- wallpaper page
+    private void DisposeRelay()
+    {
+        var relay = _relay;
+        _relay = null;
+        if (relay == null) return;
+        try
+        {
+            relay.Input -= OnRelayInput;
+            relay.Enabled = false;
+            relay.Dispose();
+        }
+        catch { /* ignore */ }
+    }
+
+    private void OnStatusTimer(object? sender, EventArgs e)
+    {
+        if (_shuttingDown) return;
+        if (_relay != null) _pointerOnDesktop = _relay.IsOnDesktop;
+        WriteStatus();
+    }
+
+    private void OnRelayInput(InputEvent ev)
+    {
+        if (_shuttingDown || !_wallpaperReady) return;
+        switch (ev.Type)
+        {
+            case "pointer":
+                _pointerEvents++;
+                _lastInputEvent = "pointer";
+                SendWallpaper("{\"type\":\"pointer\",\"x\":" + ev.X + ",\"y\":" + ev.Y + "}");
+                break;
+            case "pointerDown":
+                _pointerEvents++;
+                _lastInputEvent = "pointerDown";
+                SendWallpaper("{\"type\":\"pointerDown\"}");
+                break;
+            case "pointerUp":
+                _pointerEvents++;
+                _lastInputEvent = "pointerUp";
+                SendWallpaper("{\"type\":\"pointerUp\"}");
+                break;
+            case "pointerLeave":
+                _pointerEvents++;
+                _lastInputEvent = "pointerLeave";
+                SendWallpaper("{\"type\":\"pointerLeave\"}");
+                break;
+            case "transform":
+                _transforms++;
+                _lastInputEvent = "transform";
+                SendWallpaper("{\"type\":\"transform\"}");
+                break;
+        }
+    }
+
     private void OnWallpaperReady()
     {
         _wallpaperReady = true;
         Log("Wallpaper page ready");
+        if (_desktop != null && !_attached)
+        {
+            try
+            {
+                _attached = _desktop.Attach();
+                _parentClass = _desktop.ParentClass;
+            }
+            catch (Exception ex)
+            {
+                Log("Desktop attach threw: " + ex.Message);
+                _attached = false;
+                _parentClass = "";
+            }
+            Log($"Desktop attach attached={_attached} parent={_parentClass}");
+            if (_relay != null) _relay.Enabled = _attached;
+            if (!_attached && !_attachFailureShown)
+            {
+                _attachFailureShown = true;
+                try
+                {
+                    MessageBox.Show(
+                        "Aurora Wish couldn't attach behind the desktop icons, so the wallpaper may not be visible.\n\n" +
+                        "Preview & Controls is still available from the tray icon. You can exit from the tray.",
+                        "Aurora Wish", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                catch { /* ignore */ }
+            }
+        }
         SendWallpaper("{\"type\":\"setCamera\",\"enabled\":" + (_cameraEnabled ? "true" : "false") + "}");
         SendWallpaper("{\"type\":\"setSound\",\"enabled\":" + (_soundEnabled ? "true" : "false") + "}");
         if (_formation != 0) SendWallpaper("{\"type\":\"setFormation\",\"index\":" + _formation + "}");

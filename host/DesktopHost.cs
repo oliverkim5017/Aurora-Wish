@@ -32,8 +32,73 @@ internal sealed class DesktopHost : Form
     }
 
     public IntPtr HostHandle => Handle;
-    public bool Attached => false;
-    public string ParentClass => "";
+    public bool Attached { get; private set; }
+    public string ParentClass { get; private set; } = "";
+
+    /// <summary>
+    /// Reparent this window beneath the desktop icon layer so it renders as the
+    /// wallpaper. Returns true only when the Win32 parent chain confirms it.
+    /// </summary>
+    public bool Attach()
+    {
+        if (Attached) return true;
+        var progman = NativeMethods.FindWindow("Progman", null);
+        if (progman == IntPtr.Zero) return false;
+        NativeMethods.SendMessageTimeout(progman, 0x052C, new IntPtr(0xD), new IntPtr(0x1),
+            NativeMethods.SMTO_NORMAL, 1000, out _);
+
+        // Classic Windows 10: a top-level WorkerW hosts SHELLDLL_DefView (icons);
+        // the next top-level WorkerW sibling is the empty wallpaper layer.
+        var iconHost = IntPtr.Zero;
+        var cur = NativeMethods.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "WorkerW", null);
+        while (cur != IntPtr.Zero)
+        {
+            if (NativeMethods.FindWindowEx(cur, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
+            {
+                iconHost = cur;
+                break;
+            }
+            cur = NativeMethods.FindWindowEx(IntPtr.Zero, cur, "WorkerW", null);
+        }
+
+        IntPtr parent = IntPtr.Zero;
+        IntPtr shellView = IntPtr.Zero;
+        var raisedDesktop = false;
+        if (iconHost != IntPtr.Zero)
+        {
+            parent = NativeMethods.FindWindowEx(IntPtr.Zero, iconHost, "WorkerW", null);
+        }
+        if (parent == IntPtr.Zero)
+        {
+            // Raised-desktop fallback: Progman owns the icon view; place the host
+            // directly beneath SHELLDLL_DefView in Progman's child Z-order.
+            shellView = NativeMethods.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+            if (shellView != IntPtr.Zero)
+            {
+                parent = progman;
+                raisedDesktop = true;
+            }
+        }
+        if (parent == IntPtr.Zero) return false;
+
+        var bounds = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
+        var pt = new NativeMethods.POINT { X = bounds.Left, Y = bounds.Top };
+        NativeMethods.MapWindowPoints(IntPtr.Zero, parent, ref pt, 1);
+
+        var style = NativeMethods.GetWindowLongPtr(Handle, NativeMethods.GWL_STYLE).ToInt64();
+        var newStyle = (style & ~NativeMethods.WS_POPUP) | NativeMethods.WS_CHILD | NativeMethods.WS_VISIBLE;
+        NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWL_STYLE, new IntPtr(newStyle));
+
+        NativeMethods.SetParent(Handle, parent);
+        var insertAfter = raisedDesktop ? shellView : IntPtr.Zero;
+        NativeMethods.SetWindowPos(Handle, insertAfter, pt.X, pt.Y, bounds.Width, bounds.Height,
+            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_FRAMECHANGED | NativeMethods.SWP_SHOWWINDOW);
+        if (NativeMethods.GetParent(Handle) != parent) return false;
+
+        Attached = true;
+        ParentClass = NativeMethods.ClassName(parent);
+        return true;
+    }
 
     protected override bool ShowWithoutActivation => true;
 
@@ -73,6 +138,7 @@ internal sealed class DesktopHost : Form
         try
         {
             if (IsDisposed) return;
+            Attached = false;
             try { _webView.Dispose(); } catch { /* ignore */ }
             Close();
             Dispose();
