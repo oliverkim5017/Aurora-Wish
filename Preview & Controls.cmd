@@ -1,2 +1,2 @@
 @echo off
-start "" "%~dp0app\ChristmasWallpaper.exe" --preview
+start "" "%~dp0app\AuroraWish.exe" --preview

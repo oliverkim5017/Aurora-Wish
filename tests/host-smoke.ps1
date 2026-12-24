@@ -12,12 +12,12 @@ function Write-Step([string]$text) { Write-Host "  $text" }
 # --------------------------------------------------------------- resolve/build
 $usingDevExe = $false
 if (-not $ExePath) {
-  $appExe = Join-Path $root 'app\ChristmasWallpaper.exe'
-  $devExe = Join-Path $root 'host\bin\Release\net8.0-windows\win-x64\ChristmasWallpaper.exe'
+  $appExe = Join-Path $root 'app\AuroraWish.exe'
+  $devExe = Join-Path $root 'host\bin\Release\net8.0-windows\win-x64\AuroraWish.exe'
   if (Test-Path -LiteralPath $appExe) { $ExePath = $appExe } else { $ExePath = $devExe; $usingDevExe = $true }
 }
 if ($usingDevExe -or -not (Test-Path -LiteralPath $ExePath) -or $env:AURORA_FORCE_BUILD -eq '1') {
-  $build = Start-Process -FilePath 'dotnet' -ArgumentList @('build', (Join-Path $root 'host\ChristmasWallpaper.csproj'), '-c', 'Release', '--nologo', '-v:minimal') -PassThru -Wait -NoNewWindow
+  $build = Start-Process -FilePath 'dotnet' -ArgumentList @('build', (Join-Path $root 'host\AuroraWish.csproj'), '-c', 'Release', '--nologo', '-v:minimal') -PassThru -Wait -NoNewWindow
   if ($build.ExitCode -ne 0) { throw 'dotnet build failed' }
 }
 if (-not (Test-Path -LiteralPath $ExePath)) { throw "Missing executable: $ExePath" }
@@ -79,7 +79,7 @@ function Wait-Status([string]$description, [scriptblock]$condition, [int]$timeou
   $last = Read-Status
   throw "Timed out waiting for $description. Last status: $($last | ConvertTo-Json -Compress)"
 }
-function Get-HostProcesses { @(Get-Process -Name 'ChristmasWallpaper' -ErrorAction SilentlyContinue) }
+function Get-HostProcesses { @(Get-Process -Name 'AuroraWish' -ErrorAction SilentlyContinue) }
 function Stop-AllHosts {
   foreach ($p in (Get-HostProcesses)) { try { $p.Kill(); $p.WaitForExit(3000) | Out-Null } catch {} }
   Start-Sleep -Milliseconds 250
@@ -119,7 +119,7 @@ try {
   Write-Step "camera status: $($camSt.camera) — $($camSt.cameraReason)"
 
   $procs = Get-HostProcesses
-  if ($procs.Count -ne 1) { throw "Expected exactly one ChristmasWallpaper process, found $($procs.Count)" }
+  if ($procs.Count -ne 1) { throw "Expected exactly one AuroraWish process, found $($procs.Count)" }
   if ($procs[0].Id -ne [int]$st.pid) { throw "Status pid $($st.pid) does not match running process $($procs[0].Id)" }
 
   $pv = [IntPtr][long]$st.previewHwnd
@@ -275,7 +275,7 @@ try {
   if ($stopProc.ExitCode -ne 0) { throw "--stop exited with $($stopProc.ExitCode)" }
   $gone = $hostProc.WaitForExit(12000)
   if (-not $gone) { throw 'Host did not exit after --stop' }
-  if ((Get-HostProcesses).Count -ne 0) { throw 'Stray ChristmasWallpaper process remains after --stop' }
+  if ((Get-HostProcesses).Count -ne 0) { throw 'Stray AuroraWish process remains after --stop' }
   Write-Step '--stop terminated host cleanly: OK'
 
   if (-not $ShellOnly) {

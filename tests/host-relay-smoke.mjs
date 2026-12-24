@@ -10,8 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { CDP, sleep, waitFor } from './cdp.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const APP_EXE = join(ROOT, 'app', 'ChristmasWallpaper.exe');
-const DEV_EXE = join(ROOT, 'host', 'bin', 'Release', 'net8.0-windows', 'win-x64', 'ChristmasWallpaper.exe');
+const APP_EXE = join(ROOT, 'app', 'AuroraWish.exe');
+const DEV_EXE = join(ROOT, 'host', 'bin', 'Release', 'net8.0-windows', 'win-x64', 'AuroraWish.exe');
 const EXE = process.env.AURORA_EXE || (existsSync(APP_EXE) ? APP_EXE : DEV_EXE);
 const STATUS = join(ROOT, '.cache', 'status.json');
 

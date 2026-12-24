@@ -250,7 +250,7 @@ internal sealed class HostApplication : ApplicationContext
         var tray = new NotifyIcon
         {
             Icon = _trayIcon,
-            Text = "Aurora Wish — Christmas Wallpaper",
+            Text = "Aurora Wish",
             ContextMenuStrip = menu,
             Visible = true,
         };
