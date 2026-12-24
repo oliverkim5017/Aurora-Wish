@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Aurora Wish — A Living Christmas Card</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-formation="tree" data-entered="false" data-mode="standalone">
+
+<canvas id="scene" aria-label="Aurora Wish — a luminous particle Christmas card"></canvas>
+<div id="vignette" aria-hidden="true"></div>
+<div id="grain" aria-hidden="true"></div>
+
+<header class="brand" aria-label="Aurora Wish">
+  <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.2c.55 3.95 1.9 5.3 5.85 5.85-3.95.55-5.3 1.9-5.85 5.85-.55-3.95-1.9-5.3-5.85-5.85C6.1 6.5 7.45 5.15 8 1.2Z" fill="currentColor"/><circle cx="12.65" cy="12.55" r="1.05" fill="currentColor"/></svg>
+  <span>AURORA WISH</span>
+</header>
+
+<nav class="toolbar" id="toolbar" aria-label="Scene controls">
+  <button class="pill active" type="button" data-formation="0" aria-pressed="true" title="Tree">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 5.1 5.8h1.4L3.9 9.5h2.2L3.4 13h9.2l-2.7-3.5h2.2L9.5 5.8h1.4L8 1.8Z"/><path d="M8 13v1.5"/></svg>
+    <span>Tree</span>
+  </button>
+  <button class="pill" type="button" data-formation="1" aria-pressed="false" title="Heart">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13.7S2.2 10.15 2.2 5.75A3.2 3.2 0 0 1 8 3.85a3.2 3.2 0 0 1 5.8 1.9c0 4.4-5.8 7.95-5.8 7.95Z"/></svg>
+    <span>Heart</span>
+  </button>
+  <button class="pill" type="button" data-formation="2" aria-pressed="false" title="Snowflake">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" aria-hidden="true"><path d="M8 1.5v13M2.4 4.75l11.2 6.5M13.6 4.75 2.4 11.25M6.4 2.7 8 4.3l1.6-1.6M6.4 13.3 8 11.7l1.6 1.6"/></svg>
+    <span>Snowflake</span>
+  </button>
+  <button class="pill" type="button" data-formation="3" aria-pressed="false" title="Particle greeting">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 1.8c.42 2.75 1.3 3.63 4.05 4.05C8.3 6.27 7.42 7.15 7 9.9 6.58 7.15 5.7 6.27 2.95 5.85 5.7 5.43 6.58 4.55 7 1.8Z" fill="currentColor" stroke="none"/><path d="M12 8.4c.22 1.42.66 1.86 2.08 2.08-1.42.22-1.86.66-2.08 2.08-.22-1.42-.66-1.86-2.08-2.08 1.42-.22 1.86-.66 2.08-2.08Z" fill="currentColor" stroke="none"/><circle cx="12.3" cy="3.8" r=".8" fill="currentColor" stroke="none"/></svg>
+    <span>Wish</span>
+  </button>
+  <span class="divider" aria-hidden="true"></span>
+  <button class="tool icon-only" id="camBtn" type="button" aria-pressed="false" title="Hand gestures (C)" aria-label="Toggle hand gestures">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.6 5.6h2.5l1-1.7h4.8l1 1.7h2.5v6.3H1.6V5.6Z"/><circle cx="8" cy="8.7" r="2.05"/></svg>
+  </button>
+  <button class="tool icon-only" id="soundBtn" type="button" aria-pressed="false" title="Sound (M)" aria-label="Toggle sound">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 6.2h2.2l3-2.4v8.4l-3-2.4H2.4V6.2Z"/><path d="M10.2 5.6a3.6 3.6 0 0 1 0 4.8M12 3.8a6 6 0 0 1 0 8.4"/></svg>
+  </button>
+  <button class="tool icon-only" id="helpBtn" type="button" title="Controls (H)" aria-label="Show controls legend">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M6.2 6.2a1.9 1.9 0 1 1 2.6 1.8c-.5.2-.8.5-.8 1.1M8 11.7h.01"/></svg>
+  </button>
+  <button class="tool icon-only" id="fsBtn" type="button" title="Fullscreen (F)" aria-label="Toggle fullscreen">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/></svg>
+  </button>
+</nav>
+
+<aside class="hand-panel" id="handPanel" hidden aria-label="Hand tracking">
+  <div class="hand-frame">
+    <video id="handVideo" muted playsinline autoplay></video>
+    <canvas id="handCanvas" width="240" height="150" aria-hidden="true"></canvas>
+  </div>
+  <div class="hand-meta"><span class="hand-dot"></span><span id="handLabel">No hand</span><span class="hand-sub" id="handHint">Open palm · wave · fist</span></div>
+</aside>
+
+<aside class="hint" id="hint" aria-label="Controls">
+  <div class="hint-row"><span class="hint-key">Move</span><span>stir stardust</span></div>
+  <div class="hint-row"><span class="hint-key">Wave</span><span>send a winter gust</span></div>
+  <div class="hint-row"><span class="hint-key">Hold</span><span>make a wish</span></div>
+  <div class="hint-row"><span class="hint-key">Double-click</span><span>transform the light</span></div>
+</aside>
+
+<div class="title" id="title" aria-label="Merry Christmas — a little magic, just for you">
+  <h1>Merry Christmas</h1>
+  <p>A little magic, just for you</p>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="disconnected-banner" id="disconnectedBanner" role="alert">Preview disconnected — the wallpaper keeps running.</div>
+
+<section class="intro" id="intro" aria-label="Welcome">
+  <div class="intro-inner">
+    <div class="overline"><span class="line"></span><span>A LITTLE CHRISTMAS WISH</span><span class="line"></span></div>
+    <h1 class="intro-title">Merry Christmas</h1>
+    <p class="tagline">A living card of stardust, made to answer your hands.</p>
+    <div class="intro-actions">
+      <button class="cta" id="enterBtn" type="button">
+        <span>Enter with mouse</span>
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8h11M9 4l4 4-4 4"/></svg>
+      </button>
+      <button class="cta secondary" id="handBtn" type="button">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.6 5.6h2.5l1-1.7h4.8l1 1.7h2.5v6.3H1.6V5.6Z"/><circle cx="8" cy="8.7" r="2.05"/></svg>
+        <span>Enable hand gestures</span>
+      </button>
+    </div>
+    <label class="music-choice" for="musicCheck">
+      <input type="checkbox" id="musicCheck" checked>
+      <span>Play music</span>
+    </label>
+    <p class="intro-error" id="introError" role="status" aria-live="polite"></p>
+    <div class="privacy-note">
+      <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="3.2" y="7" width="9.6" height="7" rx="1.6"/><path d="M5.3 7V5.2a2.7 2.7 0 0 1 5.4 0V7"/></svg>
+      <span>Camera processing stays on this device</span>
+    </div>
+  </div>
+</section>
+
+<section class="fallback" id="fallback" hidden>
+  <div>
+    <h2>Merry Christmas</h2>
+    <p>This living card needs WebGL 2, which this browser or graphics driver did not provide. Try opening it in a current Chrome or Edge with hardware acceleration enabled.</p>
+  </div>
+</section>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
