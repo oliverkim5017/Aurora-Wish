@@ -3,7 +3,7 @@
 // forwards hand landmarks (and empty-hand clears) from wallpaper to preview.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,8 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const APP_EXE = join(ROOT, 'app', 'AuroraWish.exe');
 const DEV_EXE = join(ROOT, 'host', 'bin', 'Release', 'net8.0-windows', 'win-x64', 'AuroraWish.exe');
 const EXE = process.env.AURORA_EXE || (existsSync(APP_EXE) ? APP_EXE : DEV_EXE);
-const STATUS = join(ROOT, '.cache', 'status.json');
+const DATA_DIR = process.env.AURORA_WISH_DATA_DIR || join(process.env.LOCALAPPDATA, 'AuroraWish');
+const STATUS = join(DATA_DIR, 'status.json');
 
 function freePort() {
   return new Promise((res, rej) => {
@@ -56,6 +57,7 @@ try {
   host = spawn(EXE, ['--preview'], {
     env: {
       ...process.env,
+      AURORA_WISH_DATA_DIR: DATA_DIR,
       AURORA_WEBVIEW_DEBUG_PORT: String(debugWallPort),
       AURORA_WEBVIEW_PREVIEW_DEBUG_PORT: String(debugPreviewPort),
     },
@@ -68,6 +70,10 @@ try {
   }, { timeoutMs: 30000, intervalMs: 200 });
   const st = readStatus();
   console.log(`  host pid=${st.pid} attached=${st.attached} previewReady=${st.previewReady}`);
+  const webDir = join(DATA_DIR, 'web');
+  const webBuild = existsSync(webDir) ? readdirSync(webDir).find((id) => existsSync(join(webDir, id, 'index.html'))) : null;
+  assert.ok(webBuild, `embedded web assets must be extracted under ${webDir}`);
+  console.log(`  extracted web build=${webBuild}`);
 
   wall = await fetchTarget(debugWallPort, 'mode=wallpaper');
   prev = await fetchTarget(debugPreviewPort, 'mode=preview');

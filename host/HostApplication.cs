@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 
@@ -14,14 +15,14 @@ internal sealed class HostApplication : ApplicationContext
     private static readonly string[] CameraStatuses = { "starting", "active", "off", "unavailable" };
 
     private readonly object _ioLock = new();
-    private readonly string _repoRoot;
+    private readonly string _dataDir;
     private readonly string _webRoot;
-    private readonly string _cacheDir;
     private readonly string _logsDir;
     private readonly string _statusPath;
     private readonly string _logPath;
     private readonly string _wallpaperUdf;
     private readonly string _previewUdf;
+    private readonly string _photosDir;
     private readonly EventWaitHandle _showPreviewEvent;
     private readonly EventWaitHandle _stopEvent;
     private readonly bool _openPreviewOnStart;
@@ -70,17 +71,23 @@ internal sealed class HostApplication : ApplicationContext
         _stopEvent = stopEvent;
         _openPreviewOnStart = openPreviewOnStart;
 
-        _repoRoot = FindRepoRoot();
-        _webRoot = Path.Combine(_repoRoot, "web");
-        _cacheDir = Path.Combine(_repoRoot, ".cache");
-        _logsDir = Path.Combine(_cacheDir, "logs");
-        _statusPath = Path.Combine(_cacheDir, "status.json");
+        var dataRootOverride = Environment.GetEnvironmentVariable("AURORA_WISH_DATA_DIR");
+        _dataDir = string.IsNullOrWhiteSpace(dataRootOverride)
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AuroraWish")
+            : dataRootOverride;
+        _webRoot = Path.Combine(_dataDir, "web", BuildId());
+        _logsDir = Path.Combine(_dataDir, "logs");
+        _statusPath = Path.Combine(_dataDir, "status.json");
         _logPath = Path.Combine(_logsDir, "host.log");
-        _wallpaperUdf = Path.Combine(_cacheDir, "webview2", "wallpaper");
-        _previewUdf = Path.Combine(_cacheDir, "webview2", "preview");
+        _wallpaperUdf = Path.Combine(_dataDir, "webview2", "wallpaper");
+        _previewUdf = Path.Combine(_dataDir, "webview2", "preview");
+        _photosDir = Path.Combine(_dataDir, "photos");
+        Directory.CreateDirectory(_dataDir);
         Directory.CreateDirectory(_logsDir);
         Directory.CreateDirectory(_wallpaperUdf);
         Directory.CreateDirectory(_previewUdf);
+        Directory.CreateDirectory(_photosDir);
+        ExtractWebAssets();
 
         _startTimer.Tick += OnStartTimer;
         _pumpTimer.Tick += OnPumpTick;
@@ -90,24 +97,44 @@ internal sealed class HostApplication : ApplicationContext
         _statusTimer.Start();
     }
 
-    private static string FindRepoRoot()
+    private static string BuildId() => Assembly.GetExecutingAssembly().ManifestModule.ModuleVersionId.ToString("N");
+
+    private void ExtractWebAssets()
     {
-        foreach (var start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
+        var marker = Path.Combine(_webRoot, ".extracted");
+        if (File.Exists(marker)) return;
+
+        var root = Path.GetFullPath(_webRoot);
+        var prefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        Directory.CreateDirectory(root);
+        var assembly = Assembly.GetExecutingAssembly();
+        foreach (var name in assembly.GetManifestResourceNames())
         {
-            try
-            {
-                var dir = new DirectoryInfo(start);
-                while (dir != null)
-                {
-                    if (File.Exists(Path.Combine(dir.FullName, "web", "index.html")) &&
-                        Directory.Exists(Path.Combine(dir.FullName, "web", "js")))
-                        return dir.FullName;
-                    dir = dir.Parent;
-                }
-            }
-            catch { /* keep searching */ }
+            var normalized = name.Replace('\\', '/');
+            if (!normalized.StartsWith("web/", StringComparison.Ordinal)) continue;
+            var relative = normalized.Substring("web/".Length);
+            if (relative.Length == 0) continue;
+            var destination = Path.GetFullPath(Path.Combine(root, relative));
+            if (!destination.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException($"Embedded web asset '{name}' resolves outside {root}.");
+            var parent = Path.GetDirectoryName(destination);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            using var source = assembly.GetManifestResourceStream(name)
+                ?? throw new InvalidOperationException($"Embedded web asset '{name}' is missing.");
+            using var target = File.Create(destination);
+            source.CopyTo(target);
         }
-        throw new DirectoryNotFoundException("Could not find web/index.html near " + AppContext.BaseDirectory);
+        File.WriteAllText(marker, BuildId());
+
+        try
+        {
+            foreach (var dir in Directory.GetDirectories(Path.Combine(_dataDir, "web")))
+            {
+                if (string.Equals(Path.GetFileName(dir), Path.GetFileName(root), StringComparison.OrdinalIgnoreCase)) continue;
+                try { Directory.Delete(dir, true); } catch { /* best effort: a newer build folder may still be in use */ }
+            }
+        }
+        catch { /* best effort cleanup of older extracted builds */ }
     }
 
     private async void OnStartTimer(object? sender, EventArgs e)

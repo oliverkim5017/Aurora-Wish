@@ -62,7 +62,10 @@ public static class AuroraSmokeNative {
 }
 
 # ------------------------------------------------------------------ status helpers
-$statusPath = Join-Path $root '.cache\status.json'
+$dataDir = Join-Path $env:TEMP "AuroraWish-host-smoke-$PID"
+$previousDataDir = $env:AURORA_WISH_DATA_DIR
+$env:AURORA_WISH_DATA_DIR = $dataDir
+$statusPath = Join-Path $dataDir 'status.json'
 function Read-Status {
   try {
     if (-not (Test-Path -LiteralPath $statusPath)) { return $null }
@@ -108,12 +111,14 @@ $p2 = $null
 $desktopVisible = $false
 try {
   Stop-AllHosts
-  if (Test-Path -LiteralPath $statusPath) { Remove-Item -LiteralPath $statusPath -Force }
+  if (Test-Path -LiteralPath $dataDir) { Remove-Item -LiteralPath $dataDir -Recurse -Force }
 
   # ---- Phase 1: shell, preview, relay-ready, single instance
   $hostProc = Start-Process -FilePath $ExePath -ArgumentList '--preview' -PassThru
   $st = Wait-Status 'preview window + host handles' { param($s) $s.previewOpen -eq $true -and $s.previewReady -eq $true -and $s.hostHwnd -ne 0 -and $s.previewHwnd -ne 0 } 35
   Write-Step "host pid=$($st.pid) hostHwnd=$($st.hostHwnd) previewHwnd=$($st.previewHwnd)"
+  if (-not (Test-Path (Join-Path $dataDir 'web\*\index.html'))) { throw "Embedded web assets were not extracted under $dataDir\web" }
+  Write-Step "extracted web: $((Get-ChildItem (Join-Path $dataDir 'web\*\index.html')).FullName)"
 
   $camSt = Wait-Status 'camera unavailable on this PC' { param($s) $s.camera -eq 'unavailable' -and -not [string]::IsNullOrWhiteSpace($s.cameraReason) } 25
   Write-Step "camera status: $($camSt.camera) — $($camSt.cameraReason)"
@@ -312,5 +317,10 @@ finally {
   if ($null -ne $hostProc) { Stop-AllHosts }
   if ($desktopVisible) {
     try { Restore-DesktopWindows; Start-Sleep -Milliseconds 350 } catch {}
+  }
+  if ($null -eq $previousDataDir) { Remove-Item Env:AURORA_WISH_DATA_DIR -ErrorAction SilentlyContinue }
+  else { $env:AURORA_WISH_DATA_DIR = $previousDataDir }
+  for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $dataDir); $i++) {
+    try { Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 200 }
   }
 }
