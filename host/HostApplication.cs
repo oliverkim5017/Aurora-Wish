@@ -1,0 +1,656 @@
+using System.Drawing.Drawing2D;
+using System.Text.Json;
+using Microsoft.Web.WebView2.Core;
+
+namespace AuroraWish;
+
+/// <summary>
+/// Single-process owner of the wallpaper page, tray icon, companion preview,
+/// canonical state, diagnostics, and (in the next task) desktop input relay.
+/// </summary>
+internal sealed class HostApplication : ApplicationContext
+{
+    private const string VirtualHost = "christmas.local";
+    private static readonly string[] CameraStatuses = { "starting", "active", "off", "unavailable" };
+
+    private readonly object _ioLock = new();
+    private readonly string _repoRoot;
+    private readonly string _webRoot;
+    private readonly string _cacheDir;
+    private readonly string _logsDir;
+    private readonly string _statusPath;
+    private readonly string _logPath;
+    private readonly string _wallpaperUdf;
+    private readonly string _previewUdf;
+    private readonly EventWaitHandle _showPreviewEvent;
+    private readonly EventWaitHandle _stopEvent;
+    private readonly bool _openPreviewOnStart;
+
+    private readonly System.Windows.Forms.Timer _startTimer = new() { Interval = 20 };
+    private readonly System.Windows.Forms.Timer _pumpTimer = new() { Interval = 80 };
+    private readonly System.Windows.Forms.Timer _statusTimer = new() { Interval = 500 };
+
+    private DesktopHost? _desktop;
+    private PreviewForm? _preview;
+    private CoreWebView2Environment? _wallpaperEnv;
+    private CoreWebView2Environment? _previewEnv;
+    private NotifyIcon? _tray;
+    private ContextMenuStrip? _menu;
+    private ToolStripMenuItem? _cameraItem;
+    private ToolStripMenuItem? _soundItem;
+    private Icon? _trayIcon;
+
+    private bool _shuttingDown;
+    private bool _wallpaperReady;
+    private bool _previewReady;
+    private bool _previewOpen;
+    private bool _previewRequested;
+    private bool _openingPreview;
+    private bool _attached;
+    private string _parentClass = "";
+    private bool _cameraEnabled = true;
+    private bool _soundEnabled;
+    private bool _explicitCameraRequest;
+    private string _cameraStatus = "off";
+    private string? _cameraReason;
+    private int _formation;
+    private long _pointerEvents;
+    private long _transforms;
+    private bool _pointerOnDesktop;
+    private string _lastInputEvent = "";
+
+    public int ExitCode { get; private set; }
+
+    public HostApplication(EventWaitHandle showPreviewEvent, EventWaitHandle stopEvent, bool openPreviewOnStart)
+    {
+        _showPreviewEvent = showPreviewEvent;
+        _stopEvent = stopEvent;
+        _openPreviewOnStart = openPreviewOnStart;
+
+        _repoRoot = FindRepoRoot();
+        _webRoot = Path.Combine(_repoRoot, "web");
+        _cacheDir = Path.Combine(_repoRoot, ".cache");
+        _logsDir = Path.Combine(_cacheDir, "logs");
+        _statusPath = Path.Combine(_cacheDir, "status.json");
+        _logPath = Path.Combine(_logsDir, "host.log");
+        _wallpaperUdf = Path.Combine(_cacheDir, "webview2", "wallpaper");
+        _previewUdf = Path.Combine(_cacheDir, "webview2", "preview");
+        Directory.CreateDirectory(_logsDir);
+        Directory.CreateDirectory(_wallpaperUdf);
+        Directory.CreateDirectory(_previewUdf);
+
+        _startTimer.Tick += OnStartTimer;
+        _pumpTimer.Tick += OnPumpTick;
+        _statusTimer.Tick += (_, _) => { if (!_shuttingDown) WriteStatus(); };
+        _startTimer.Start();
+        _pumpTimer.Start();
+        _statusTimer.Start();
+    }
+
+    private static string FindRepoRoot()
+    {
+        foreach (var start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
+        {
+            try
+            {
+                var dir = new DirectoryInfo(start);
+                while (dir != null)
+                {
+                    if (File.Exists(Path.Combine(dir.FullName, "web", "index.html")) &&
+                        Directory.Exists(Path.Combine(dir.FullName, "web", "js")))
+                        return dir.FullName;
+                    dir = dir.Parent;
+                }
+            }
+            catch { /* keep searching */ }
+        }
+        throw new DirectoryNotFoundException("Could not find web/index.html near " + AppContext.BaseDirectory);
+    }
+
+    private async void OnStartTimer(object? sender, EventArgs e)
+    {
+        _startTimer.Stop();
+        try
+        {
+            await InitializeAsync();
+        }
+        catch (Exception ex)
+        {
+            Log("Startup failed: " + ex);
+            ExitCode = 1;
+            try
+            {
+                MessageBox.Show(
+                    "Aurora Wish couldn't start.\n\n" + ex.Message +
+                    "\n\nAurora Wish needs the Microsoft Edge WebView2 Runtime (installed on most Windows 10 and 11 PCs).",
+                    "Aurora Wish", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            catch { /* ignore */ }
+            Shutdown();
+        }
+    }
+
+    private async Task InitializeAsync()
+    {
+        Log($"Starting host pid={Environment.ProcessId} openPreview={_openPreviewOnStart}");
+        _tray = CreateTray();
+        UpdateTrayChecks();
+
+        _desktop = new DesktopHost();
+        _desktop.MessageReceived += OnWallpaperMessage;
+        _desktop.Show();
+
+        _wallpaperEnv = await CreateEnvironmentAsync(_wallpaperUdf);
+        await _desktop.InitializeAsync(_wallpaperEnv, $"https://{VirtualHost}/index.html?mode=wallpaper", ConfigureCore);
+        if (_openPreviewOnStart) _previewRequested = true;
+        Log("Wallpaper WebView initialized; waiting for page ready");
+        WriteStatus();
+    }
+
+    private static Task<CoreWebView2Environment> CreateEnvironmentAsync(string userDataFolder)
+    {
+        var options = new CoreWebView2EnvironmentOptions
+        {
+            AdditionalBrowserArguments = "--autoplay-policy=no-user-gesture-required --no-first-run --disable-features=msWebOOUI,msPdfOOUI",
+        };
+        return CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
+    }
+
+    private void ConfigureCore(CoreWebView2 core)
+    {
+        core.SetVirtualHostNameToFolderMapping(VirtualHost, _webRoot, CoreWebView2HostResourceAccessKind.DenyCors);
+        var s = core.Settings;
+        s.AreDefaultContextMenusEnabled = false;
+        s.AreDevToolsEnabled = false;
+        s.IsZoomControlEnabled = false;
+        s.AreBrowserAcceleratorKeysEnabled = false;
+        s.IsStatusBarEnabled = false;
+        s.IsSwipeNavigationEnabled = false;
+        s.IsWebMessageEnabled = true;
+
+        core.NewWindowRequested += (_, e) => { e.Handled = true; };
+        core.NavigationStarting += (_, e) =>
+        {
+            if (!e.Uri.StartsWith($"https://{VirtualHost}/", StringComparison.OrdinalIgnoreCase)) e.Cancel = true;
+        };
+        core.PermissionRequested += (_, e) =>
+        {
+            var local = e.Uri != null && e.Uri.StartsWith($"https://{VirtualHost}/", StringComparison.OrdinalIgnoreCase);
+            if (local && e.PermissionKind == CoreWebView2PermissionKind.Camera)
+            {
+                e.State = CoreWebView2PermissionState.Allow;
+                e.Handled = true;
+            }
+            else
+            {
+                e.State = CoreWebView2PermissionState.Deny;
+                e.Handled = true;
+            }
+        };
+    }
+
+    // ----------------------------------------------------------------- tray
+    private NotifyIcon CreateTray()
+    {
+        var menu = new ContextMenuStrip { ShowImageMargin = false, ShowCheckMargin = true };
+        var openItem = new ToolStripMenuItem("Open preview && controls");
+        openItem.Click += (_, _) => { if (_preview != null) FocusPreview(); else { _previewRequested = true; if (_wallpaperReady) OpenPreview(); } };
+        var nextItem = new ToolStripMenuItem("Next sculpture");
+        nextItem.Click += (_, _) => SendWallpaper("{\"type\":\"transform\"}");
+        _cameraItem = new ToolStripMenuItem("Hand gestures (camera)");
+        _cameraItem.Click += (_, _) => RouteCamera(!_cameraEnabled, true);
+        _soundItem = new ToolStripMenuItem("Sound");
+        _soundItem.Click += (_, _) => RouteSound(!_soundEnabled);
+        var exitItem = new ToolStripMenuItem("Exit");
+        exitItem.Click += (_, _) => Shutdown();
+        menu.Items.AddRange(new ToolStripItem[]
+        {
+            openItem, nextItem, new ToolStripSeparator(), _cameraItem, _soundItem, new ToolStripSeparator(), exitItem,
+        });
+        _menu = menu;
+
+        using var bmp = new Bitmap(32, 32);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            using var bg = new SolidBrush(Color.FromArgb(7, 18, 44));
+            g.FillEllipse(bg, 1, 1, 30, 30);
+            using var ring = new Pen(Color.FromArgb(120, 170, 255), 1.4f);
+            g.DrawEllipse(ring, 2, 2, 28, 28);
+            using var gold = new SolidBrush(Color.FromArgb(255, 220, 150));
+            g.FillPolygon(gold, new[]
+            {
+                new PointF(16, 5), new PointF(19, 12.5f), new PointF(27, 16), new PointF(19, 19.5f),
+                new PointF(16, 27), new PointF(13, 19.5f), new PointF(9, 16), new PointF(13, 12.5f),
+            });
+            using var dot = new SolidBrush(Color.FromArgb(150, 220, 255));
+            g.FillEllipse(dot, 23, 22, 3.2f, 3.2f);
+        }
+        var hIcon = bmp.GetHicon();
+        using (var temp = Icon.FromHandle(hIcon))
+        {
+            _trayIcon = (Icon)temp.Clone();
+        }
+        NativeMethods.DestroyIcon(hIcon);
+
+        var tray = new NotifyIcon
+        {
+            Icon = _trayIcon,
+            Text = "Aurora Wish — Christmas Wallpaper",
+            ContextMenuStrip = menu,
+            Visible = true,
+        };
+        tray.DoubleClick += (_, _) => { if (_preview != null) FocusPreview(); else { _previewRequested = true; if (_wallpaperReady) OpenPreview(); } };
+        return tray;
+    }
+
+    private void UpdateTrayChecks()
+    {
+        if (_cameraItem != null) _cameraItem.Checked = _cameraEnabled;
+        if (_soundItem != null) _soundItem.Checked = _soundEnabled;
+    }
+
+    private void ShowBalloon(string title, string text)
+    {
+        if (_shuttingDown || _tray == null) return;
+        try { _tray.ShowBalloonTip(3500, title, text, ToolTipIcon.Info); } catch { /* ignore */ }
+    }
+
+    private void DisposeTray()
+    {
+        try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { /* ignore */ }
+        _tray = null;
+        try { _menu?.Dispose(); } catch { /* ignore */ }
+        _menu = null;
+        try { _trayIcon?.Dispose(); } catch { /* ignore */ }
+        _trayIcon = null;
+    }
+
+    // ------------------------------------------------------------- lifecycle
+    private void OnPumpTick(object? sender, EventArgs e)
+    {
+        if (_shuttingDown) return;
+        if (_stopEvent.WaitOne(0))
+        {
+            Log("Stop signal received");
+            Shutdown();
+            return;
+        }
+        if (_showPreviewEvent.WaitOne(0))
+        {
+            if (_preview != null) FocusPreview();
+            else { _previewRequested = true; if (_wallpaperReady) OpenPreview(); }
+        }
+    }
+
+    private async void OpenPreview()
+    {
+        if (_shuttingDown) return;
+        if (_preview != null) { FocusPreview(); return; }
+        if (_openingPreview || !_wallpaperReady) { _previewRequested = true; return; }
+        _openingPreview = true;
+        _previewRequested = false;
+        PreviewForm? form = null;
+        try
+        {
+            if (_previewEnv == null) _previewEnv = await CreateEnvironmentAsync(_previewUdf);
+            if (_shuttingDown) return;
+            form = new PreviewForm();
+            _preview = form;
+            _previewReady = false;
+            _previewOpen = true;
+            form.MessageReceived += OnPreviewMessage;
+            form.FormClosed += OnPreviewClosed;
+            form.Show();
+            Log("Preview window opened");
+            WriteStatus();
+            await form.InitializeAsync(_previewEnv, $"https://{VirtualHost}/index.html?mode=preview", ConfigureCore);
+            if (ReferenceEquals(_preview, form)) WriteStatus();
+        }
+        catch (Exception ex)
+        {
+            Log("Preview failed: " + ex);
+            if (form != null && ReferenceEquals(_preview, form))
+            {
+                CleanupPreview(false);
+                if (!_shuttingDown)
+                {
+                    try
+                    {
+                        MessageBox.Show("Preview & Controls couldn't open.\n\n" + ex.Message, "Aurora Wish",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    catch { /* ignore */ }
+                }
+            }
+        }
+        finally
+        {
+            _openingPreview = false;
+            if (!_shuttingDown)
+            {
+                if (_previewRequested && _wallpaperReady && _preview == null) OpenPreview();
+                else if (_previewRequested && _preview != null) { _previewRequested = false; FocusPreview(); }
+            }
+        }
+    }
+
+    private void FocusPreview()
+    {
+        if (_preview == null) return;
+        try
+        {
+            if (_preview.WindowState == FormWindowState.Minimized) _preview.WindowState = FormWindowState.Normal;
+            _preview.Show();
+            _preview.Activate();
+            _preview.BringToFront();
+        }
+        catch { /* ignore */ }
+    }
+
+    private void OnPreviewClosed(object? sender, FormClosedEventArgs e)
+    {
+        if (sender is PreviewForm form && ReferenceEquals(_preview, form))
+        {
+            Log("Preview window closed");
+            CleanupPreview(!_shuttingDown);
+        }
+    }
+
+    private void CleanupPreview(bool notifyWallpaper)
+    {
+        var form = _preview;
+        _preview = null;
+        _previewReady = false;
+        _previewOpen = false;
+        if (form != null)
+        {
+            try { form.MessageReceived -= OnPreviewMessage; } catch { /* ignore */ }
+            try { form.FormClosed -= OnPreviewClosed; } catch { /* ignore */ }
+            try { if (!form.IsDisposed) form.Dispose(); } catch { /* ignore */ }
+        }
+        if (!_shuttingDown)
+        {
+            if (notifyWallpaper) SendWallpaper("{\"type\":\"setPreviewOpen\",\"open\":false}");
+            PushState();
+            WriteStatus();
+        }
+    }
+
+    private void Shutdown()
+    {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
+        Log("Shutting down");
+        StopTimers();
+        CleanupPreview(false);
+        try { _desktop?.DisposeHost(); } catch { /* ignore */ }
+        _desktop = null;
+        DisposeTray();
+        try { ExitThread(); } catch { /* ignore */ }
+    }
+
+    private void StopTimers()
+    {
+        try { _startTimer.Stop(); _startTimer.Dispose(); } catch { /* ignore */ }
+        try { _pumpTimer.Stop(); _pumpTimer.Dispose(); } catch { /* ignore */ }
+        try { _statusTimer.Stop(); _statusTimer.Dispose(); } catch { /* ignore */ }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _shuttingDown = true;
+            StopTimers();
+            CleanupPreview(false);
+            try { _desktop?.DisposeHost(); } catch { /* ignore */ }
+            _desktop = null;
+            DisposeTray();
+        }
+        base.Dispose(disposing);
+    }
+
+    // -------------------------------------------------------- wallpaper page
+    private void OnWallpaperReady()
+    {
+        _wallpaperReady = true;
+        Log("Wallpaper page ready");
+        SendWallpaper("{\"type\":\"setCamera\",\"enabled\":" + (_cameraEnabled ? "true" : "false") + "}");
+        SendWallpaper("{\"type\":\"setSound\",\"enabled\":" + (_soundEnabled ? "true" : "false") + "}");
+        if (_formation != 0) SendWallpaper("{\"type\":\"setFormation\",\"index\":" + _formation + "}");
+        if (_preview != null && _previewReady)
+        {
+            SendWallpaper("{\"type\":\"setPreviewOpen\",\"open\":true}");
+            PushState();
+        }
+        WriteStatus();
+        if (_previewRequested && _preview == null) OpenPreview();
+        else if (_preview != null && _previewReady) PushState();
+    }
+
+    private void OnWallpaperMessage(string json)
+    {
+        if (_shuttingDown) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+            var type = root.TryGetProperty("type", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
+            switch (type)
+            {
+                case "ready":
+                    OnWallpaperReady();
+                    break;
+                case "formationChanged":
+                    if (root.TryGetProperty("index", out var ip) && ip.ValueKind == JsonValueKind.Number &&
+                        ip.TryGetInt32(out var idx) && idx >= 0 && idx < 4)
+                    {
+                        _formation = idx;
+                        Log("Formation -> " + idx);
+                        PushState();
+                        WriteStatus();
+                    }
+                    break;
+                case "cameraStatus":
+                {
+                    var status = root.TryGetProperty("status", out var sp) && sp.ValueKind == JsonValueKind.String ? sp.GetString() : "off";
+                    var reason = root.TryGetProperty("reason", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString() : null;
+                    if (status == null || Array.IndexOf(CameraStatuses, status) < 0) status = "unavailable";
+                    _cameraStatus = status;
+                    _cameraReason = reason;
+                    _cameraEnabled = status is "starting" or "active";
+                    if (status == "unavailable")
+                    {
+                        if (_explicitCameraRequest)
+                        {
+                            _explicitCameraRequest = false;
+                            ShowBalloon("Hand gestures unavailable", reason ?? "No camera found on this PC.");
+                        }
+                    }
+                    else if (status == "active")
+                    {
+                        _explicitCameraRequest = false;
+                    }
+                    Log("Camera " + status + (string.IsNullOrEmpty(reason) ? "" : " (" + reason + ")"));
+                    UpdateTrayChecks();
+                    PushState();
+                    WriteStatus();
+                    break;
+                }
+                case "audioStatus":
+                {
+                    var enabled = root.TryGetProperty("enabled", out var ap) && ap.ValueKind == JsonValueKind.True;
+                    _soundEnabled = enabled;
+                    Log("Audio enabled=" + enabled);
+                    UpdateTrayChecks();
+                    PushState();
+                    WriteStatus();
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("Bad wallpaper message: " + ex.Message);
+        }
+    }
+
+    private void SendWallpaper(string json)
+    {
+        if (!_wallpaperReady || _desktop == null) return;
+        _desktop.SendJson(json);
+    }
+
+    private void RouteCamera(bool enabled, bool explicitRequest)
+    {
+        if (!enabled) _explicitCameraRequest = false;
+        else if (explicitRequest) _explicitCameraRequest = true;
+        _cameraEnabled = enabled;
+        UpdateTrayChecks();
+        PushState();
+        WriteStatus();
+        SendWallpaper("{\"type\":\"setCamera\",\"enabled\":" + (enabled ? "true" : "false") + "}");
+    }
+
+    private void RouteSound(bool enabled)
+    {
+        _soundEnabled = enabled;
+        UpdateTrayChecks();
+        PushState();
+        WriteStatus();
+        SendWallpaper("{\"type\":\"setSound\",\"enabled\":" + (enabled ? "true" : "false") + "}");
+    }
+
+    // ----------------------------------------------------------- preview page
+    private void OnPreviewMessage(string json)
+    {
+        if (_shuttingDown) return;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+            var type = root.TryGetProperty("type", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
+            if (type == "previewReady")
+            {
+                if (_preview == null) return;
+                _previewReady = true;
+                Log("Preview page ready");
+                SendWallpaper("{\"type\":\"setPreviewOpen\",\"open\":true}");
+                PushState();
+                WriteStatus();
+                return;
+            }
+            if (type != "command") return;
+            var action = root.TryGetProperty("action", out var ap) && ap.ValueKind == JsonValueKind.String ? ap.GetString() : null;
+            switch (action)
+            {
+                case "setFormation":
+                    if (root.TryGetProperty("index", out var ip) && ip.ValueKind == JsonValueKind.Number &&
+                        ip.TryGetInt32(out var idx) && idx >= 0 && idx < 4)
+                        SendWallpaper("{\"type\":\"setFormation\",\"index\":" + idx + "}");
+                    break;
+                case "next":
+                    SendWallpaper("{\"type\":\"transform\"}");
+                    break;
+                case "setCamera":
+                    if (root.TryGetProperty("enabled", out var ep) && ep.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        RouteCamera(ep.GetBoolean(), true);
+                    break;
+                case "setSound":
+                    if (root.TryGetProperty("enabled", out var sp) && sp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        RouteSound(sp.GetBoolean());
+                    break;
+                case "gust":
+                    SendWallpaper("{\"type\":\"gust\"}");
+                    break;
+                case "glow":
+                    if (root.TryGetProperty("on", out var gp) && gp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        SendWallpaper("{\"type\":\"glow\",\"on\":" + (gp.GetBoolean() ? "true" : "false") + "}");
+                    break;
+                default:
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("Bad preview message: " + ex.Message);
+        }
+    }
+
+    private string BuildHostStateJson()
+    {
+        var state = new
+        {
+            type = "hostState",
+            formation = _formation,
+            cameraStatus = _cameraStatus,
+            cameraReason = _cameraReason,
+            cameraEnabled = _cameraEnabled,
+            soundEnabled = _soundEnabled,
+            previewOpen = _previewOpen,
+            connected = true,
+        };
+        return JsonSerializer.Serialize(state);
+    }
+
+    private void PushState()
+    {
+        if (_shuttingDown) return;
+        if (_preview != null && _previewReady) _preview.SendJson(BuildHostStateJson());
+    }
+
+    // ------------------------------------------------------------- diagnostics
+    private void Log(string message)
+    {
+        try
+        {
+            lock (_ioLock)
+            {
+                File.AppendAllText(_logPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {message}{Environment.NewLine}");
+            }
+        }
+        catch { /* diagnostics must never crash the gift */ }
+    }
+
+    private void WriteStatus()
+    {
+        try
+        {
+            long hostHwnd = 0, previewHwnd = 0;
+            try { if (_desktop != null && !_desktop.IsDisposed) hostHwnd = _desktop.HostHandle.ToInt64(); } catch { /* ignore */ }
+            try { if (_previewOpen && _preview != null && !_preview.IsDisposed) previewHwnd = _preview.PreviewHandle.ToInt64(); } catch { /* ignore */ }
+            var status = new
+            {
+                pid = Environment.ProcessId,
+                attached = _attached,
+                parentClass = _parentClass,
+                pointerEvents = _pointerEvents,
+                transforms = _transforms,
+                pointerOnDesktop = _pointerOnDesktop,
+                lastInputEvent = _lastInputEvent,
+                formation = _formation,
+                camera = _cameraStatus,
+                cameraReason = _cameraReason,
+                sound = _soundEnabled,
+                previewOpen = _previewOpen,
+                hostHwnd,
+                previewHwnd,
+                wallpaperReady = _wallpaperReady,
+            };
+            var json = JsonSerializer.Serialize(status);
+            lock (_ioLock)
+            {
+                var tmp = _statusPath + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, _statusPath, true);
+            }
+        }
+        catch { /* diagnostics must never crash the gift */ }
+    }
+}
