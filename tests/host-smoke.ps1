@@ -112,7 +112,7 @@ try {
 
   # ---- Phase 1: shell, preview, relay-ready, single instance
   $hostProc = Start-Process -FilePath $ExePath -ArgumentList '--preview' -PassThru
-  $st = Wait-Status 'preview window + host handles' { param($s) $s.previewOpen -eq $true -and $s.hostHwnd -ne 0 -and $s.previewHwnd -ne 0 } 35
+  $st = Wait-Status 'preview window + host handles' { param($s) $s.previewOpen -eq $true -and $s.previewReady -eq $true -and $s.hostHwnd -ne 0 -and $s.previewHwnd -ne 0 } 35
   Write-Step "host pid=$($st.pid) hostHwnd=$($st.hostHwnd) previewHwnd=$($st.previewHwnd)"
 
   $camSt = Wait-Status 'camera unavailable on this PC' { param($s) $s.camera -eq 'unavailable' -and -not [string]::IsNullOrWhiteSpace($s.cameraReason) } 25
@@ -145,7 +145,7 @@ try {
   $exited = $p2.WaitForExit(8000)
   if (-not $exited) { throw 'Second default launch did not exit quickly' }
   if ($p2.ExitCode -ne 0) { throw "Second launch exited with $($p2.ExitCode)" }
-  $reopened = Wait-Status 'preview reopened via existing host' { param($s) $s.previewOpen -eq $true -and $s.pid -eq $st.pid -and $s.previewHwnd -ne 0 -and $s.previewHwnd -ne $pv.ToInt64() } 12
+  $reopened = Wait-Status 'preview reopened via existing host' { param($s) $s.previewOpen -eq $true -and $s.previewReady -eq $true -and $s.pid -eq $st.pid -and $s.previewHwnd -ne 0 -and $s.previewHwnd -ne $pv.ToInt64() } 12
   $procs = Get-HostProcesses
   if ($procs.Count -ne 1) { throw "Expected one host after second launch, found $($procs.Count)" }
   Write-Step "second launch reopened preview in same host pid=$($reopened.pid): OK"

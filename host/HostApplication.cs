@@ -728,6 +728,7 @@ internal sealed class HostApplication : ApplicationContext
                 cameraReason = _cameraReason,
                 sound = _soundEnabled,
                 previewOpen = _previewOpen,
+                previewReady = _previewOpen && _previewReady,
                 hostHwnd,
                 previewHwnd,
                 wallpaperReady = _wallpaperReady,
