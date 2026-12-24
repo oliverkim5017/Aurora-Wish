@@ -68,6 +68,9 @@ async function loadFonts() {
 async function boot() {
   const params = new URLSearchParams(location.search);
   const mode = params.get('mode') || 'standalone';
+  const isPreview = mode === 'preview';
+  const isWallpaper = mode === 'wallpaper';
+  const isStandalone = !isPreview && !isWallpaper;
   document.body.dataset.mode = mode;
   const rawFormation = (params.get('formation') || 'tree').toLowerCase();
   const initialIndex = FORM_ALIASES[rawFormation] ?? 0;
@@ -134,6 +137,36 @@ async function boot() {
   let hands = null;
   let audio = null;
   let pendingCameraEnter = false;
+  const webview = (typeof window !== 'undefined' && window.chrome && window.chrome.webview) ? window.chrome.webview : null;
+  const hostLinked = !!webview;
+  const hostState = {
+    formation: initialIndex, cameraStatus: 'off', cameraReason: null,
+    cameraEnabled: false, soundEnabled: false, previewOpen: false, connected: false,
+  };
+  let previewConnected = false;
+  let previewShownFormation = initialIndex;
+  let relayPreviewOpen = false;
+
+  function postToHost(message) {
+    if (!webview) return false;
+    try { webview.postMessage(message); return true; } catch (_) { return false; }
+  }
+
+  function onHostMessage(fn) {
+    if (!webview) return;
+    webview.addEventListener('message', (event) => {
+      let data = event.data;
+      if (typeof data === 'string') {
+        try { data = JSON.parse(data); } catch (_) { return; }
+      }
+      if (data && typeof data === 'object') fn(data);
+    });
+  }
+
+  function previewSend(action, extra = {}) {
+    if (!isPreview || !previewConnected) return false;
+    return postToHost({ type: 'command', action, ...extra });
+  }
 
   const glowOn = () => Object.values(glowSources).some(Boolean);
   function syncGlow() {
@@ -146,6 +179,12 @@ async function boot() {
   }
 
   function refreshAudioState() {
+    if (isPreview) {
+      const on = previewConnected && hostState.soundEnabled;
+      els.soundBtn.setAttribute('aria-pressed', String(on));
+      els.soundBtn.title = on ? 'Mute sound (M)' : 'Sound (M)';
+      return;
+    }
     if (audio) Object.assign(audioState, audio.getState());
     els.soundBtn.setAttribute('aria-pressed', String(audioState.enabled));
     els.soundBtn.title = audioState.enabled ? 'Mute sound (M)' : 'Sound (M)';
@@ -161,6 +200,11 @@ async function boot() {
   }
 
   function toggleSound() {
+    if (isPreview) {
+      if (!previewConnected) return;
+      previewSend('setSound', { enabled: !hostState.soundEnabled });
+      return;
+    }
     if (!audio) return;
     setAudioEnabled(!audio.getState().enabled);
   }
@@ -207,23 +251,46 @@ async function boot() {
     engine.gust(dir);
     if (audio) audio.gust();
     if (toast) showToast('A gust of stardust');
+    if (isPreview && previewConnected) previewSend('gust');
   }
 
   function nextFormation(via = 'ui') {
+    if (isPreview) {
+      const next = (engine.getState().formationIndex + 1) % 4;
+      previewSend('next');
+      return next;
+    }
     const next = engine.transform();
     applyFormationUI(next);
     cueFormationAudio(next);
     showToast(FORM_LABELS[next]);
+    if (isWallpaper && hostLinked) postToHost({ type: 'formationChanged', index: next });
     return next;
   }
 
   function goToFormation(index, via = 'pill') {
     index = ((index % 4) + 4) % 4;
+    if (isPreview) {
+      previewSend('setFormation', { index });
+      return index;
+    }
     engine.setFormation(index);
     applyFormationUI(index);
     cueFormationAudio(index);
     showToast(FORM_LABELS[index]);
+    if (isWallpaper && hostLinked) postToHost({ type: 'formationChanged', index });
     return index;
+  }
+
+  function applyPreviewFormation(index) {
+    index = ((index % 4) + 4) % 4;
+    const cur = engine.getState().formationIndex;
+    if (cur !== index || engine.getState().gathering) {
+      engine.setFormation(index);
+      showToast(FORM_LABELS[index]);
+    }
+    applyFormationUI(index);
+    previewShownFormation = index;
   }
 
   function enterScene({ instant = false } = {}) {
@@ -275,6 +342,20 @@ async function boot() {
   }
 
   function updateCameraUI() {
+    if (isWallpaper) {
+      els.camBtn.setAttribute('aria-pressed', String(cameraState.status === 'active' || cameraState.status === 'starting'));
+      els.handPanel.hidden = true;
+      return;
+    }
+    if (isPreview) {
+      const on = hostState.cameraEnabled || hostState.cameraStatus === 'starting' || hostState.cameraStatus === 'active';
+      els.camBtn.setAttribute('aria-pressed', String(previewConnected && on));
+      els.handBtn.disabled = !previewConnected;
+      const showPanel = previewConnected && entered && hostState.cameraStatus === 'active';
+      els.handPanel.hidden = !showPanel;
+      if (showPanel) els.handLabel.textContent = handLabelText(cameraState.label, cameraState.label !== 'None');
+      return;
+    }
     const active = cameraState.status === 'active';
     const busy = cameraState.status === 'starting';
     els.camBtn.setAttribute('aria-pressed', String(active || busy));
@@ -298,6 +379,12 @@ async function boot() {
 
   function onHandsStatus(next) {
     Object.assign(cameraState, next);
+    if (isWallpaper) {
+      if (next.status === 'unavailable' || next.status === 'off') releaseCameraSources();
+      updateCameraUI();
+      if (hostLinked) postToHost({ type: 'cameraStatus', status: cameraState.status, reason: cameraState.reason ?? null });
+      return;
+    }
     if (next.status === 'unavailable') {
       releaseCameraSources();
       const reason = next.reason || 'Hand tracking is unavailable — mouse gestures still work.';
@@ -350,6 +437,14 @@ async function boot() {
     cameraState.score = score || 0;
     if (hands) cameraState.frameCount = hands.getState().frameCount;
     skeletonFrames++;
+    if (isWallpaper) {
+      if (relayPreviewOpen && hostLinked && landmarks) {
+        const points = [];
+        for (const lm of landmarks) points.push(lm.x, lm.y);
+        postToHost({ type: 'handFrame', points, label, score });
+      }
+      return;
+    }
     if (entered && cameraState.status === 'active') {
       drawHandSkeleton(landmarks);
       els.handLabel.textContent = handLabelText(label, !!landmarks);
@@ -357,6 +452,21 @@ async function boot() {
   }
 
   async function enableCameraForEntry() {
+    if (isPreview) {
+      els.handBtn.blur();
+      if (!previewConnected) return;
+      previewSend('setSound', { enabled: els.musicCheck.checked });
+      if (hostState.cameraStatus === 'active') {
+        els.introError.textContent = '';
+        enterScene({ instant: false });
+        return;
+      }
+      pendingCameraEnter = true;
+      els.introError.textContent = 'Waking hand tracking…';
+      if (hostState.cameraStatus !== 'starting') previewSend('setCamera', { enabled: true });
+      updateCameraUI();
+      return;
+    }
     if (!hands) return;
     els.handBtn.blur();
     els.introError.textContent = '';
@@ -371,6 +481,12 @@ async function boot() {
   }
 
   function toggleCamera() {
+    if (isPreview) {
+      if (!previewConnected) return;
+      const on = hostState.cameraEnabled || hostState.cameraStatus === 'starting' || hostState.cameraStatus === 'active';
+      previewSend('setCamera', { enabled: !on });
+      return;
+    }
     if (!hands) return;
     const st = hands.getState().status;
     if (st === 'active' || st === 'starting') {
@@ -382,13 +498,159 @@ async function boot() {
     }
   }
 
+  // ------------------------------------------------------- host bridge handlers
+  function updatePreviewCommandButtons() {
+    if (!isPreview) return;
+    const off = !previewConnected;
+    for (const b of [...els.pills, els.camBtn, els.soundBtn, els.enterBtn]) b.disabled = off;
+    els.handBtn.disabled = off;
+  }
+
+  function handlePreviewHostState(msg) {
+    previewConnected = msg.connected !== false;
+    hostState.connected = previewConnected;
+    hostState.previewOpen = msg.previewOpen !== false;
+    if (Number.isInteger(msg.formation)) hostState.formation = ((msg.formation % 4) + 4) % 4;
+    if (typeof msg.cameraStatus === 'string') hostState.cameraStatus = msg.cameraStatus;
+    hostState.cameraReason = typeof msg.cameraReason === 'string' ? msg.cameraReason : null;
+    hostState.cameraEnabled = !!msg.cameraEnabled;
+    hostState.soundEnabled = !!msg.soundEnabled;
+    cameraState.status = hostState.cameraStatus;
+    cameraState.reason = hostState.cameraReason;
+    cameraState.ready = hostState.cameraStatus === 'active';
+    cameraState.running = hostState.cameraStatus === 'active';
+    cameraState.frameCount = 0;
+    document.body.classList.toggle('disconnected', !previewConnected);
+    updatePreviewCommandButtons();
+    if (previewConnected) {
+      if (hostState.formation !== previewShownFormation) {
+        applyPreviewFormation(hostState.formation);
+      } else {
+        applyFormationUI(hostState.formation);
+      }
+      if (!entered && pendingCameraEnter) {
+        if (hostState.cameraStatus === 'active') {
+          pendingCameraEnter = false;
+          els.introError.textContent = '';
+          enterScene({ instant: false });
+        } else if (hostState.cameraStatus === 'starting') {
+          els.introError.textContent = 'Waking hand tracking…';
+        } else if (hostState.cameraStatus === 'unavailable') {
+          pendingCameraEnter = false;
+          els.introError.textContent = hostState.cameraReason || 'Hand tracking is unavailable — mouse gestures will still work.';
+        }
+      }
+      if (hostState.cameraStatus === 'active' && entered) els.introError.textContent = '';
+    }
+    refreshAudioState();
+    updateCameraUI();
+  }
+
+  function handlePreviewHandFrame(msg) {
+    if (!previewConnected) return;
+    const pts = Array.isArray(msg.points) ? msg.points : null;
+    if (!pts || pts.length !== 42 || pts.some((v) => typeof v !== 'number' || !Number.isFinite(v))) return;
+    const landmarks = [];
+    for (let i = 0; i < 21; i++) landmarks.push({ x: pts[i * 2], y: pts[i * 2 + 1] });
+    const label = typeof msg.label === 'string' ? msg.label : 'None';
+    cameraState.label = label;
+    cameraState.score = Number.isFinite(msg.score) ? msg.score : 0;
+    skeletonFrames++;
+    drawHandSkeleton(landmarks);
+    if (entered && hostState.cameraStatus === 'active') {
+      els.handLabel.textContent = handLabelText(label, true);
+    }
+  }
+
+  async function handleWallpaperSound(want) {
+    const actual = await setAudioEnabled(!!want);
+    if (isWallpaper && hostLinked) postToHost({ type: 'audioStatus', enabled: !!actual });
+  }
+
+  function handleWallpaperHostMessage(msg) {
+    switch (msg.type) {
+      case 'pointer':
+        if (Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+          engine.setPointer(msg.x, msg.y);
+          lastPointerSource = 'host';
+        }
+        break;
+      case 'pointerDown':
+        glowSources.hostPointer = true;
+        syncGlow();
+        break;
+      case 'pointerUp':
+        glowSources.hostPointer = false;
+        syncGlow();
+        break;
+      case 'pointerLeave':
+        glowSources.hostPointer = false;
+        syncGlow();
+        if (lastPointerSource === 'host') {
+          engine.pointerLeave();
+          lastPointerSource = null;
+        }
+        wave.reset();
+        lastMoveX = null; lastMoveY = null;
+        break;
+      case 'transform':
+        nextFormation('host');
+        break;
+      case 'setFormation':
+        if (Number.isInteger(msg.index)) goToFormation(msg.index, 'host');
+        break;
+      case 'gust':
+        triggerGust(1);
+        break;
+      case 'glow':
+        glowSources.hostCommand = !!msg.on;
+        syncGlow();
+        break;
+      case 'setCamera':
+        if (hands) {
+          if (msg.enabled) {
+            const st = hands.getState().status;
+            if (st !== 'active' && st !== 'starting') {
+              pendingCameraEnter = false;
+              els.introError.textContent = '';
+              hands.start();
+            }
+          } else {
+            hands.stop();
+          }
+        }
+        break;
+      case 'setSound':
+        handleWallpaperSound(!!msg.enabled);
+        break;
+      case 'setPreviewOpen':
+        relayPreviewOpen = !!msg.open;
+        break;
+      default:
+        break;
+    }
+  }
+
+  function handleHostMessage(msg) {
+    if (!msg || typeof msg.type !== 'string') return;
+    if (isPreview) {
+      if (msg.type === 'hostState') handlePreviewHostState(msg);
+      else if (msg.type === 'handFrame') handlePreviewHandFrame(msg);
+      return;
+    }
+    if (isWallpaper) handleWallpaperHostMessage(msg);
+  }
+
   function releaseLocalPointers() {
+    if (isWallpaper) return;
+    const wasOn = glowSources.mouse || glowSources.space;
     glowSources.mouse = false;
     glowSources.space = false;
     syncGlow();
     engine.pointerLeave();
     wave.reset();
     lastMoveX = null; lastMoveY = null;
+    if (wasOn && isPreview && previewConnected) previewSend('glow', { on: false });
   }
 
   function isInteractive(target) {
@@ -404,7 +666,9 @@ async function boot() {
 
   // -------------------------------------------------------------- true events
   window.addEventListener('pointermove', (e) => {
+    if (isWallpaper) return;
     if (!entered) return;
+    if (isPreview && !previewConnected) return;
     if (isInteractive(e.target)) {
       if (engine.getState().pointerActive) engine.pointerLeave();
       wave.reset();
@@ -424,7 +688,9 @@ async function boot() {
   }, { passive: true });
 
   window.addEventListener('pointerdown', (e) => {
+    if (isWallpaper) return;
     if (!entered || e.button !== 0 || isInteractive(e.target)) return;
+    if (isPreview && !previewConnected) return;
     e.preventDefault();
     const x = e.clientX, y = e.clientY;
     virtualPointer.x = x; virtualPointer.y = y;
@@ -432,14 +698,17 @@ async function boot() {
     lastPointerSource = 'dom';
     glowSources.mouse = true;
     syncGlow();
+    if (isPreview && previewConnected) previewSend('glow', { on: true });
     const now = performance.now();
     if (now - lastGlowToast > 4500) { lastGlowToast = now; showToast('Make a wish'); }
   });
 
   window.addEventListener('pointerup', () => {
+    if (isWallpaper) return;
     if (!glowSources.mouse) return;
     glowSources.mouse = false;
     syncGlow();
+    if (isPreview && previewConnected) previewSend('glow', { on: false });
   });
   window.addEventListener('pointercancel', releaseLocalPointers);
   window.addEventListener('blur', releaseLocalPointers);
@@ -448,13 +717,17 @@ async function boot() {
   });
 
   window.addEventListener('dblclick', (e) => {
+    if (isWallpaper) return;
     if (!entered || isInteractive(e.target)) return;
+    if (isPreview && !previewConnected) return;
     e.preventDefault();
     nextFormation('dblclick');
   });
 
   window.addEventListener('wheel', (e) => {
+    if (isWallpaper) return;
     if (!entered || isInteractive(e.target)) return;
+    if (isPreview && !previewConnected) return;
     e.preventDefault();
     const now = performance.now();
     if (now - wheelLock < 650) return;
@@ -463,6 +736,8 @@ async function boot() {
   }, { passive: false });
 
   window.addEventListener('keydown', (e) => {
+    if (isWallpaper) return;
+    if (isPreview && !previewConnected) return;
     if (!entered) {
       if ((e.key === 'Enter' || e.key === ' ') && !e.repeat && !isInteractive(document.activeElement)) {
         e.preventDefault();
@@ -478,6 +753,7 @@ async function boot() {
       if (!glowSources.space) {
         glowSources.space = true;
         syncGlow();
+        if (isPreview && previewConnected) previewSend('glow', { on: true });
         const now = performance.now();
         if (now - lastGlowToast > 4500) { lastGlowToast = now; showToast('Make a wish'); }
       }
@@ -513,13 +789,21 @@ async function boot() {
   });
 
   window.addEventListener('keyup', (e) => {
+    if (isWallpaper) return;
     if ((e.key === ' ' || e.code === 'Space') && glowSources.space) {
       glowSources.space = false;
       syncGlow();
+      if (isPreview && previewConnected) previewSend('glow', { on: false });
     }
   });
 
   els.enterBtn.addEventListener('click', async () => {
+    if (isPreview) {
+      if (!previewConnected) return;
+      enterScene({ instant: false });
+      previewSend('setSound', { enabled: els.musicCheck.checked });
+      return;
+    }
     enterScene({ instant: false });
     await setAudioEnabled(els.musicCheck.checked);
   });
@@ -536,7 +820,7 @@ async function boot() {
   els.fsBtn.addEventListener('click', () => { toggleFullscreen(); els.fsBtn.blur(); });
   window.addEventListener('resize', () => engine.resize());
 
-  if (mode === 'standalone') {
+  if (!isPreview) {
     hands = new HandsController({
       videoElement: els.handVideo,
       onStatus: onHandsStatus,
@@ -553,6 +837,11 @@ async function boot() {
   if (initialNoHint) els.hint.classList.add('hidden');
   els.helpBtn.setAttribute('aria-pressed', String(!initialNoHint));
   if (initialEntered) enterScene({ instant: true });
+  if (isPreview) {
+    previewConnected = false;
+    previewShownFormation = initialIndex;
+    updatePreviewCommandButtons();
+  }
   updateCameraUI();
 
   window.__engine = engine;
@@ -560,23 +849,38 @@ async function boot() {
   window.__aurora = {
     getState: () => {
       const s = engine.getState();
+      const connected = isPreview ? previewConnected : (isWallpaper ? hostLinked : true);
+      const audioInfo = isPreview
+        ? { enabled: previewConnected && hostState.soundEnabled, contextState: 'host', musicLoop: previewConnected && hostState.soundEnabled }
+        : (audio ? { ...audioState, ...audio.getState() } : { ...audioState });
+      const cameraInfo = isPreview
+        ? {
+            status: cameraState.status, reason: cameraState.reason,
+            ready: cameraState.status === 'active', running: cameraState.status === 'active',
+            label: cameraState.label, score: cameraState.score, frameCount: 0,
+          }
+        : (hands ? { ...cameraState, ...hands.getState() } : { ...cameraState });
       return {
         ...s,
         mode,
+        connected,
         entered,
         hintHidden,
         formationLabel: FORM_LABELS[s.formationIndex],
         webgl: s.webgl || 'webgl2',
         reducedMotion,
-        audio: audio ? { ...audioState, ...audio.getState() } : { ...audioState },
-        camera: hands ? { ...cameraState, ...hands.getState() } : { ...cameraState },
+        audio: audioInfo,
+        camera: cameraInfo,
         skeletonFrames,
       };
     },
     hideHint: () => setHint(false),
     showHint: () => setHint(true),
   };
+  onHostMessage(handleHostMessage);
   document.body.dataset.ready = 'true';
+  if (isPreview) postToHost({ type: 'previewReady' });
+  else if (isWallpaper) postToHost({ type: 'ready' });
 }
 
 boot();
