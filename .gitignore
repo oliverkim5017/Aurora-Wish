@@ -1,0 +1,7 @@
+.cache/
+.superpowers/
+host/bin/
+host/obj/
+tests/artifacts/
+app/
+prototype/

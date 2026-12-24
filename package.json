@@ -1,0 +1,10 @@
+{
+  "name": "aurora-wish",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/gestures.test.mjs tests/formations.test.mjs",
+    "smoke": "node tests/browser-smoke.mjs",
+    "preview-test": "node tests/preview-contract.test.mjs"
+  }
+}
