@@ -48,6 +48,7 @@ internal sealed class HostApplication : ApplicationContext
     private bool _previewRequested;
     private bool _openingPreview;
     private bool _attachFailureShown;
+    private string? _engineError;
     private bool _attached;
     private string _parentClass = "";
     private bool _cameraEnabled = true;
@@ -145,18 +146,24 @@ internal sealed class HostApplication : ApplicationContext
         _desktop.MessageReceived += OnWallpaperMessage;
         _desktop.Show();
 
-        _wallpaperEnv = await CreateEnvironmentAsync(_wallpaperUdf);
+        _wallpaperEnv = await CreateEnvironmentAsync(_wallpaperUdf, "AURORA_WEBVIEW_DEBUG_PORT");
         await _desktop.InitializeAsync(_wallpaperEnv, $"https://{VirtualHost}/index.html?mode=wallpaper", ConfigureCore);
         if (_openPreviewOnStart) _previewRequested = true;
         Log("Wallpaper WebView initialized; waiting for page ready");
+        ShowBalloon("Aurora Wish", "Aurora Wish is alive — click the tray icon for Preview & Controls.");
         WriteStatus();
     }
 
-    private static Task<CoreWebView2Environment> CreateEnvironmentAsync(string userDataFolder)
+    private static Task<CoreWebView2Environment> CreateEnvironmentAsync(string userDataFolder, string debugPortEnvName)
     {
+        var browserArgs = "--autoplay-policy=no-user-gesture-required --no-first-run --disable-features=msWebOOUI,msPdfOOUI";
+        // Opt-in loopback DevTools port used only by the host-level relay test.
+        var rawPort = Environment.GetEnvironmentVariable(debugPortEnvName);
+        if (int.TryParse(rawPort, out var debugPort) && debugPort > 0 && debugPort <= 65535)
+            browserArgs += $" --remote-debugging-port={debugPort} --remote-allow-origins=*";
         var options = new CoreWebView2EnvironmentOptions
         {
-            AdditionalBrowserArguments = "--autoplay-policy=no-user-gesture-required --no-first-run --disable-features=msWebOOUI,msPdfOOUI",
+            AdditionalBrowserArguments = browserArgs,
         };
         return CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
     }
@@ -174,6 +181,7 @@ internal sealed class HostApplication : ApplicationContext
         s.IsWebMessageEnabled = true;
 
         core.NewWindowRequested += (_, e) => { e.Handled = true; };
+        core.DownloadStarting += (_, e) => { e.Cancel = true; };
         core.NavigationStarting += (_, e) =>
         {
             if (!e.Uri.StartsWith($"https://{VirtualHost}/", StringComparison.OrdinalIgnoreCase)) e.Cancel = true;
@@ -246,7 +254,12 @@ internal sealed class HostApplication : ApplicationContext
             ContextMenuStrip = menu,
             Visible = true,
         };
-        tray.DoubleClick += (_, _) => { if (_preview != null) FocusPreview(); else { _previewRequested = true; if (_wallpaperReady) OpenPreview(); } };
+        tray.MouseClick += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            if (_preview != null) FocusPreview();
+            else { _previewRequested = true; if (_wallpaperReady) OpenPreview(); }
+        };
         return tray;
     }
 
@@ -299,7 +312,7 @@ internal sealed class HostApplication : ApplicationContext
         PreviewForm? form = null;
         try
         {
-            if (_previewEnv == null) _previewEnv = await CreateEnvironmentAsync(_previewUdf);
+            if (_previewEnv == null) _previewEnv = await CreateEnvironmentAsync(_previewUdf, "AURORA_WEBVIEW_PREVIEW_DEBUG_PORT");
             if (_shuttingDown) return;
             form = new PreviewForm();
             _preview = form;
@@ -449,7 +462,7 @@ internal sealed class HostApplication : ApplicationContext
             case "pointer":
                 _pointerEvents++;
                 _lastInputEvent = "pointer";
-                SendWallpaper("{\"type\":\"pointer\",\"x\":" + ev.X + ",\"y\":" + ev.Y + "}");
+                SendWallpaper(JsonSerializer.Serialize(new { type = "pointer", x = ev.X, y = ev.Y }));
                 break;
             case "pointerDown":
                 _pointerEvents++;
@@ -477,6 +490,7 @@ internal sealed class HostApplication : ApplicationContext
     private void OnWallpaperReady()
     {
         _wallpaperReady = true;
+        _engineError = null;
         Log("Wallpaper page ready");
         if (_desktop != null && !_attached)
         {
@@ -579,6 +593,40 @@ internal sealed class HostApplication : ApplicationContext
                     WriteStatus();
                     break;
                 }
+                case "handFrame":
+                {
+                    if (_preview == null || !_previewReady || !_previewOpen) break;
+                    if (!root.TryGetProperty("points", out var pts) || pts.ValueKind != JsonValueKind.Array) break;
+                    var len = pts.GetArrayLength();
+                    if (len != 0 && len != 42) break;
+                    var clean = new double[len];
+                    var valid = true;
+                    var pIndex = 0;
+                    foreach (var v in pts.EnumerateArray())
+                    {
+                        if (v.ValueKind != JsonValueKind.Number || !v.TryGetDouble(out var d) || double.IsNaN(d) || double.IsInfinity(d))
+                        {
+                            valid = false;
+                            break;
+                        }
+                        clean[pIndex++] = d;
+                    }
+                    if (!valid) break;
+                    var label = root.TryGetProperty("label", out var lp) && lp.ValueKind == JsonValueKind.String ? (lp.GetString() ?? "None") : "None";
+                    if (label.Length > 40) label = label.Substring(0, 40);
+                    var score = 0.0;
+                    if (root.TryGetProperty("score", out var scp) && scp.ValueKind == JsonValueKind.Number) scp.TryGetDouble(out score);
+                    if (double.IsNaN(score) || double.IsInfinity(score)) score = 0;
+                    score = Math.Clamp(score, 0.0, 1.0);
+                    _preview.SendJson(JsonSerializer.Serialize(new { type = "handFrame", points = clean, label, score }));
+                    break;
+                }
+                case "engineFailed":
+                {
+                    var reason = root.TryGetProperty("reason", out var rp) && rp.ValueKind == JsonValueKind.String ? (rp.GetString() ?? "WebGL unavailable") : "WebGL unavailable";
+                    OnWallpaperEngineFailed(reason);
+                    break;
+                }
                 default:
                     break;
             }
@@ -589,6 +637,37 @@ internal sealed class HostApplication : ApplicationContext
         }
     }
 
+    private void OnWallpaperEngineFailed(string reason)
+    {
+        _engineError = reason;
+        Log("Wallpaper engine failed: " + reason);
+        // Make the fallback card visible in the desktop layer and explain why.
+        if (_desktop != null && !_attached)
+        {
+            try
+            {
+                _attached = _desktop.Attach();
+                _parentClass = _desktop.ParentClass;
+            }
+            catch (Exception ex)
+            {
+                Log("Failure-path attach threw: " + ex.Message);
+            }
+        }
+        _wallpaperReady = true;
+        if (_relay != null) _relay.Enabled = false;
+        WriteStatus();
+        try
+        {
+            MessageBox.Show(
+                "Aurora Wish couldn't start its graphics engine, so the wallpaper is showing a fallback card.\n\n" +
+                reason + "\n\nWebGL 2 may be disabled or blocked by the graphics driver. Preview & Controls is still available from the tray, and you can exit from the tray.",
+                "Aurora Wish", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        catch { /* ignore */ }
+        if (_previewRequested && _preview == null) OpenPreview();
+    }
+
     private void SendWallpaper(string json)
     {
         if (!_wallpaperReady || _desktop == null) return;
@@ -597,9 +676,22 @@ internal sealed class HostApplication : ApplicationContext
 
     private void RouteCamera(bool enabled, bool explicitRequest)
     {
-        if (!enabled) _explicitCameraRequest = false;
-        else if (explicitRequest) _explicitCameraRequest = true;
-        _cameraEnabled = enabled;
+        if (enabled)
+        {
+            if (explicitRequest) _explicitCameraRequest = true;
+            _cameraEnabled = true;
+            if (_cameraStatus != "active")
+            {
+                // Optimistic state must not look like a failed attempt to Preview.
+                _cameraStatus = "starting";
+                _cameraReason = null;
+            }
+        }
+        else
+        {
+            _explicitCameraRequest = false;
+            _cameraEnabled = false;
+        }
         UpdateTrayChecks();
         PushState();
         WriteStatus();
@@ -632,6 +724,14 @@ internal sealed class HostApplication : ApplicationContext
                 Log("Preview page ready");
                 SendWallpaper("{\"type\":\"setPreviewOpen\",\"open\":true}");
                 PushState();
+                WriteStatus();
+                return;
+            }
+            if (type == "engineFailed")
+            {
+                var reason = root.TryGetProperty("reason", out var rp) && rp.ValueKind == JsonValueKind.String ? (rp.GetString() ?? "WebGL unavailable") : "WebGL unavailable";
+                _engineError = reason;
+                Log("Preview engine failed: " + reason);
                 WriteStatus();
                 return;
             }
@@ -729,6 +829,7 @@ internal sealed class HostApplication : ApplicationContext
                 sound = _soundEnabled,
                 previewOpen = _previewOpen,
                 previewReady = _previewOpen && _previewReady,
+                engineError = _engineError,
                 hostHwnd,
                 previewHwnd,
                 wallpaperReady = _wallpaperReady,

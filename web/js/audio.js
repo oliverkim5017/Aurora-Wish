@@ -238,7 +238,19 @@ export function createAudio() {
       try {
         if (!ensureContext()) { enabled = false; return false; }
         if (ctx.state !== 'running') {
-          try { await ctx.resume(); } catch (_) { /* may stay suspended */ }
+          try {
+            await Promise.race([
+              ctx.resume().catch(() => {}),
+              new Promise((resolve) => setTimeout(resolve, 450)),
+            ]);
+          } catch (_) { /* stay failed/disabled below */ }
+        }
+        // Report enabled only when sound can actually play; a suspended
+        // context (autoplay policy, no device) must stay visibly off.
+        if (ctx.state !== 'running') {
+          enabled = false;
+          clearInterval(timer); timer = 0;
+          return false;
         }
         enabled = true;
         const t = ctx.currentTime;

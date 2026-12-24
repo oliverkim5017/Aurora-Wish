@@ -31,6 +31,7 @@ export class HandsController {
     this.stream = null;
     this.running = false;
     this.starting = false;
+    this.attempt = 0;
     this.raf = 0;
     this.tracker = new HandGestureState();
     this.status = 'off';
@@ -107,9 +108,15 @@ export class HandsController {
   async start() {
     if (this.running) return true;
     if (this.starting) return false;
+    // Every start attempt owns a monotonic token; stop() and newer starts
+    // invalidate older attempts so a late model/getUserMedia resolution can
+    // never attach a stale stream or overwrite the active one.
+    const attempt = ++this.attempt;
+    const stale = () => attempt !== this.attempt;
     this.starting = true;
     this._setStatus('starting', null);
     const fail = (reason) => {
+      if (stale()) return false;
       this.starting = false;
       this.running = false;
       this._setStatus('unavailable', reason);
@@ -120,11 +127,13 @@ export class HandsController {
       return fail(REASON_NO_ACCESS);
     }
     if (!(await this.hasVideoInput())) return fail(REASON_NO_CAMERA);
+    if (stale()) return false;
     try {
       await this.initModel();
     } catch (_) {
       return fail(REASON_MODEL);
     }
+    if (stale()) return false;
 
     let stream;
     try {
@@ -140,8 +149,8 @@ export class HandsController {
       return fail(REASON_CAMERA);
     }
 
-    // stop() may have been called while awaiting the camera/model.
-    if (!this.starting) {
+    // stop() or a newer start may have invalidated this attempt while awaiting.
+    if (stale()) {
       for (const track of stream.getTracks()) track.stop();
       return false;
     }
@@ -151,6 +160,12 @@ export class HandsController {
     this.video.muted = true;
     this.video.playsInline = true;
     try { await this.video.play(); } catch (_) { /* autoplay policies do not block muted inline video */ }
+    if (stale()) {
+      if (this.stream === stream) this.stream = null;
+      if (this.video.srcObject === stream) this.video.srcObject = null;
+      for (const track of stream.getTracks()) track.stop();
+      return false;
+    }
 
     this.tracker.reset();
     this.running = true;
@@ -206,6 +221,7 @@ export class HandsController {
   }
 
   stop() {
+    this.attempt++;
     this.starting = false;
     this.running = false;
     cancelAnimationFrame(this.raf);

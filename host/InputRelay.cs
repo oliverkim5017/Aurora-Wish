@@ -1,6 +1,6 @@
 namespace AuroraWish;
 
-internal readonly record struct InputEvent(string Type, int X, int Y);
+internal readonly record struct InputEvent(string Type, double X, double Y);
 
 /// <summary>
 /// Polls the cursor and mouse buttons while the cursor is over the desktop
@@ -17,8 +17,8 @@ internal sealed class InputRelay : IDisposable
     private bool _wasOnDesktop;
     private bool _prevLeft;
     private bool _prevMid;
-    private int _lastX = int.MinValue;
-    private int _lastY = int.MinValue;
+    private double _lastX = double.NaN;
+    private double _lastY = double.NaN;
 
     public event Action<InputEvent>? Input;
     public long PointerEventCount { get; private set; }
@@ -56,14 +56,14 @@ internal sealed class InputRelay : IDisposable
     {
         if (sendLeave)
         {
-            if (_prevLeft) Emit(new InputEvent("pointerUp", _lastX == int.MinValue ? 0 : _lastX, _lastY == int.MinValue ? 0 : _lastY));
+            if (_prevLeft) Emit(new InputEvent("pointerUp", double.IsNaN(_lastX) ? 0.5 : _lastX, double.IsNaN(_lastY) ? 0.5 : _lastY));
             if (_wasOnDesktop) Emit(new InputEvent("pointerLeave", 0, 0));
         }
         _wasOnDesktop = false;
         _prevLeft = false;
         _prevMid = false;
-        _lastX = int.MinValue;
-        _lastY = int.MinValue;
+        _lastX = double.NaN;
+        _lastY = double.NaN;
         IsOnDesktop = false;
     }
 
@@ -82,30 +82,32 @@ internal sealed class InputRelay : IDisposable
 
         var inPrimary = pt.X >= _primary.Left && pt.X < _primary.Right && pt.Y >= _primary.Top && pt.Y < _primary.Bottom;
         var onDesktop = false;
-        var rx = 0;
-        var ry = 0;
+        var nx = 0.5;
+        var ny = 0.5;
         if (inPrimary)
         {
             var hit = NativeMethods.WindowFromPoint(pt);
             var root = hit != IntPtr.Zero ? NativeMethods.GetAncestor(hit, NativeMethods.GA_ROOT) : IntPtr.Zero;
             var cls = root != IntPtr.Zero ? NativeMethods.ClassName(root) : "";
             onDesktop = cls == "Progman" || cls == "WorkerW";
-            rx = pt.X - _primary.Left;
-            ry = pt.Y - _primary.Top;
+            // Normalized 0..1 coordinates stay correct at 125%/150% Windows DPI
+            // scaling, where the page's CSS viewport is smaller than physical pixels.
+            nx = Math.Clamp((double)(pt.X - _primary.Left) / Math.Max(1, _primary.Width), 0.0, 1.0);
+            ny = Math.Clamp((double)(pt.Y - _primary.Top) / Math.Max(1, _primary.Height), 0.0, 1.0);
         }
 
         if (!onDesktop)
         {
             if (_wasOnDesktop || _prevLeft || _prevMid)
             {
-                if (_prevLeft) Emit(new InputEvent("pointerUp", _lastX == int.MinValue ? rx : _lastX, _lastY == int.MinValue ? ry : _lastY));
+                if (_prevLeft) Emit(new InputEvent("pointerUp", double.IsNaN(_lastX) ? nx : _lastX, double.IsNaN(_lastY) ? ny : _lastY));
                 if (_wasOnDesktop) Emit(new InputEvent("pointerLeave", 0, 0));
             }
             _wasOnDesktop = false;
             _prevLeft = false;
             _prevMid = false;
-            _lastX = int.MinValue;
-            _lastY = int.MinValue;
+            _lastX = double.NaN;
+            _lastY = double.NaN;
             IsOnDesktop = false;
             return;
         }
@@ -118,22 +120,22 @@ internal sealed class InputRelay : IDisposable
             _wasOnDesktop = true;
             _prevLeft = false;
             _prevMid = false;
-            _lastX = rx;
-            _lastY = ry;
-            Emit(new InputEvent("pointer", rx, ry));
+            _lastX = nx;
+            _lastY = ny;
+            Emit(new InputEvent("pointer", nx, ny));
         }
-        else if (rx != _lastX || ry != _lastY)
+        else if (Math.Abs(nx - _lastX) > 0.00005 || Math.Abs(ny - _lastY) > 0.00005)
         {
-            _lastX = rx;
-            _lastY = ry;
-            Emit(new InputEvent("pointer", rx, ry));
+            _lastX = nx;
+            _lastY = ny;
+            Emit(new InputEvent("pointer", nx, ny));
         }
 
-        if (leftDown && !_prevLeft) Emit(new InputEvent("pointerDown", rx, ry));
-        else if (!leftDown && _prevLeft) Emit(new InputEvent("pointerUp", rx, ry));
+        if (leftDown && !_prevLeft) Emit(new InputEvent("pointerDown", nx, ny));
+        else if (!leftDown && _prevLeft) Emit(new InputEvent("pointerUp", nx, ny));
         _prevLeft = leftDown;
 
-        if (midDown && !_prevMid) Emit(new InputEvent("transform", rx, ry));
+        if (midDown && !_prevMid) Emit(new InputEvent("transform", nx, ny));
         _prevMid = midDown;
 
         IsOnDesktop = true;

@@ -118,6 +118,10 @@ async function boot() {
     });
   } catch (err) {
     showFallback(err);
+    try {
+      const wv = window.chrome && window.chrome.webview;
+      if (wv) wv.postMessage({ type: 'engineFailed', reason: String((err && err.message) || err).slice(0, 240) });
+    } catch (_) { /* host unavailable */ }
     return;
   }
 
@@ -126,6 +130,7 @@ async function boot() {
   let hintHidden = initialNoHint;
   let hintTimer = 0, toastTimer = 0, wheelLock = 0, lastGlowToast = -1e9;
   let audioBloomTimer = 0, audioSettleTimer = 0, lastGlowOn = false;
+  let audioBusy = false, audioDesired = false, audioWaiters = [];
   let lastMoveX = null, lastMoveY = null;
   const glowSources = { mouse: false, space: false, camera: false, hostPointer: false, hostCommand: false };
   let lastPointerSource = null;
@@ -186,17 +191,44 @@ async function boot() {
       return;
     }
     if (audio) Object.assign(audioState, audio.getState());
-    els.soundBtn.setAttribute('aria-pressed', String(audioState.enabled));
-    els.soundBtn.title = audioState.enabled ? 'Mute sound (M)' : 'Sound (M)';
+    const shown = audioBusy ? audioDesired : audioState.enabled;
+    els.soundBtn.setAttribute('aria-pressed', String(shown));
+    els.soundBtn.title = shown ? 'Mute sound (M)' : 'Sound (M)';
   }
 
-  async function setAudioEnabled(want) {
-    if (!audio) return false;
-    let actual = false;
-    try { actual = await audio.setEnabled(!!want); } catch (_) { actual = false; }
+  function setAudioEnabled(want) {
+    if (!audio) return Promise.resolve(false);
+    audioDesired = !!want;
     refreshAudioState();
-    if (!!want && !actual) showToast('Sound is unavailable right now');
-    return actual;
+    return new Promise((resolve) => {
+      audioWaiters.push(resolve);
+      if (audioBusy) return;
+      audioBusy = true;
+      (async () => {
+        let failedEnable = false;
+        try {
+          // Serialize enable/disable requests and always converge on the latest
+          // desired state, even if the user toggled while suspend/resume was pending.
+          while (audio.getState().enabled !== audioDesired) {
+            const target = audioDesired;
+            let res = false;
+            try { res = await audio.setEnabled(target); } catch (_) { res = false; }
+            if (!!res !== target) {
+              if (target) { failedEnable = true; audioDesired = false; }
+              break;
+            }
+          }
+        } finally {
+          audioBusy = false;
+          refreshAudioState();
+          const result = audio.getState().enabled;
+          if (failedEnable) showToast('Sound is unavailable right now');
+          const waiters = audioWaiters;
+          audioWaiters = [];
+          for (const resolveWaiter of waiters) resolveWaiter(result);
+        }
+      })();
+    });
   }
 
   function toggleSound() {
@@ -206,7 +238,8 @@ async function boot() {
       return;
     }
     if (!audio) return;
-    setAudioEnabled(!audio.getState().enabled);
+    const shown = audioBusy ? audioDesired : audio.getState().enabled;
+    setAudioEnabled(!shown);
   }
 
   function cueFormationAudio(index) {
@@ -438,10 +471,14 @@ async function boot() {
     if (hands) cameraState.frameCount = hands.getState().frameCount;
     skeletonFrames++;
     if (isWallpaper) {
-      if (relayPreviewOpen && hostLinked && landmarks) {
-        const points = [];
-        for (const lm of landmarks) points.push(lm.x, lm.y);
-        postToHost({ type: 'handFrame', points, label, score });
+      if (relayPreviewOpen && hostLinked) {
+        if (landmarks) {
+          const points = [];
+          for (const lm of landmarks) points.push(lm.x, lm.y);
+          postToHost({ type: 'handFrame', points, label, score });
+        } else {
+          postToHost({ type: 'handFrame', points: [], label: 'None', score: 0 });
+        }
       }
       return;
     }
@@ -535,7 +572,7 @@ async function boot() {
           enterScene({ instant: false });
         } else if (hostState.cameraStatus === 'starting') {
           els.introError.textContent = 'Waking hand tracking…';
-        } else if (hostState.cameraStatus === 'unavailable') {
+        } else if (hostState.cameraStatus === 'unavailable' && !hostState.cameraEnabled) {
           pendingCameraEnter = false;
           els.introError.textContent = hostState.cameraReason || 'Hand tracking is unavailable — mouse gestures will still work.';
         }
@@ -549,7 +586,16 @@ async function boot() {
   function handlePreviewHandFrame(msg) {
     if (!previewConnected) return;
     const pts = Array.isArray(msg.points) ? msg.points : null;
-    if (!pts || pts.length !== 42 || pts.some((v) => typeof v !== 'number' || !Number.isFinite(v))) return;
+    if (!pts) return;
+    if (pts.length === 0) {
+      cameraState.label = 'None';
+      cameraState.score = 0;
+      skeletonFrames++;
+      drawHandSkeleton(null);
+      if (entered && hostState.cameraStatus === 'active') els.handLabel.textContent = handLabelText('None', false);
+      return;
+    }
+    if (pts.length !== 42 || pts.some((v) => typeof v !== 'number' || !Number.isFinite(v))) return;
     const landmarks = [];
     for (let i = 0; i < 21; i++) landmarks.push({ x: pts[i * 2], y: pts[i * 2 + 1] });
     const label = typeof msg.label === 'string' ? msg.label : 'None';
@@ -571,7 +617,9 @@ async function boot() {
     switch (msg.type) {
       case 'pointer':
         if (Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
-          engine.setPointer(msg.x, msg.y);
+          // Host desktop coordinates are normalized 0..1 so 125%/150% DPI
+          // scaling (smaller CSS viewport) still lands on the cursor.
+          engine.setPointer(clamp(msg.x, 0, 1) * window.innerWidth, clamp(msg.y, 0, 1) * window.innerHeight);
           lastPointerSource = 'host';
         }
         break;

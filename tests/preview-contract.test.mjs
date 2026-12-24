@@ -144,6 +144,10 @@ async function run() {
     await sendHost({ type: 'handFrame', points: pts, label: 'Open_Palm', score: 0.93 });
     await waitFor('handFrame processed', async () => (await state()).skeletonFrames >= 1, { timeoutMs: 3000 });
     assert.match(await cdp.evaluate("document.querySelector('#handLabel').textContent"), /Open palm/i);
+    // Empty-hand frames clear the skeleton and label (relayed when the hand leaves view).
+    await sendHost({ type: 'handFrame', points: [], label: 'None', score: 0 });
+    await waitFor('empty handFrame clears skeleton', async () => (await state()).skeletonFrames >= 2, { timeoutMs: 3000 });
+    await waitFor('hand label resets', async () => /No hand/i.test(await cdp.evaluate("document.querySelector('#handLabel').textContent")), { timeoutMs: 3000 });
     const r = await cdp.send('Page.captureScreenshot', { format: 'png', fromSurface: true });
     writeFileSync(join(ART, '10-preview-contract.png'), Buffer.from(r.data, 'base64'));
 
@@ -192,6 +196,11 @@ async function run() {
     await sleep(160);
     assert.equal((await state()).entered, false, 'overlay waits for camera active');
     assert.ok((await cdp.evaluate("document.querySelector('#introError').textContent")).length > 0, 'overlay shows waking state');
+    // Stale optimistic state race: an unavailable status with cameraEnabled still true is not terminal.
+    await sendHost(handState('unavailable', true, { cameraReason: 'stale previous error' }));
+    await sleep(180);
+    assert.equal((await state()).entered, false, 'pending camera entry ignores stale unavailable while cameraEnabled=true');
+    assert.ok(!/stale previous error/.test(await cdp.evaluate("document.querySelector('#introError').textContent")), 'stale camera error is not shown while enable is pending');
     await sendHost(handState('starting', true, { cameraReason: null }));
     await sleep(180);
     assert.equal((await state()).entered, false, 'overlay stays while host camera is starting');
@@ -213,8 +222,27 @@ async function run() {
   }
 }
 
+async function runWebglFailureCheck() {
+  const server = await startStaticServer(WEB);
+  const session = await launchChrome({ width: 1280, height: 800, extraArgs: ['--disable-3d-apis', '--disable-webgl', '--disable-webgl2'] });
+  const { cdp } = session;
+  try {
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: MOCK_HOST });
+    await cdp.send('Page.navigate', { url: `${server.url}/index.html?mode=preview&hint=0` });
+    await waitFor('WebGL fallback ready', () => cdp.evaluate("document.body.dataset.ready === 'true' && document.body.dataset.fallback === 'true'"), { timeoutMs: 20000 });
+    assert.equal(await cdp.evaluate("document.querySelector('#fallback').checkVisibility()"), true, 'WebGL failure card visible');
+    const msgs = await cdp.evaluate('window.__hostOutbox || []');
+    assert.ok(msgs.some((m) => m && m.type === 'engineFailed' && typeof m.reason === 'string' && m.reason.length > 0), 'engineFailed posted to host');
+    console.log('  preview engine-failure fallback: OK');
+  } finally {
+    await session.close();
+    await server.close();
+  }
+}
+
 try {
   await run();
+  await runWebglFailureCheck();
   console.log('preview-contract: PASS');
 } catch (err) {
   failed = true;

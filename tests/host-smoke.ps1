@@ -207,13 +207,30 @@ try {
     Write-Step "pointer moves forwarded: pointerEvents $eventsBefore -> $($s1.pointerEvents), pointerOnDesktop=$($s1.pointerOnDesktop)"
 
     # Left-hold glow on the desktop; screenshot while held.
+    $slBefore = Read-Status
+    $transBeforeLeft = [long]$slBefore.transforms
+    $formBeforeLeft = [int]$slBefore.formation
     [AuroraSmokeNative]::SetCursorPos($safeX, $safeY) | Out-Null
     Start-Sleep -Milliseconds 120
     Send-Mouse 0x0002
     Start-Sleep -Milliseconds 750
     Save-Screen 'desktop-glow.png' | Out-Null
     Send-Mouse 0x0004
-    Start-Sleep -Milliseconds 200
+    $sLeft = Wait-Status 'left button release forwarded' { param($s) $s.lastInputEvent -eq 'pointerUp' } 5
+    if ([long]$sLeft.transforms -ne $transBeforeLeft -or [int]$sLeft.formation -ne $formBeforeLeft) { throw 'Left click/hold on the desktop must not advance transforms or formation' }
+    Write-Step 'left click + hold forwarded without any transform: OK'
+
+    # Automated empty-desktop double-click must also never advance transforms.
+    for ($i = 0; $i -lt 2; $i++) {
+      Send-Mouse 0x0002
+      Start-Sleep -Milliseconds 42
+      Send-Mouse 0x0004
+      Start-Sleep -Milliseconds 75
+    }
+    Start-Sleep -Milliseconds 650
+    $sDbl = Read-Status
+    if ([long]$sDbl.transforms -ne $transBeforeLeft -or [int]$sDbl.formation -ne $formBeforeLeft) { throw 'Left double-click on the desktop must not advance transforms or formation' }
+    Write-Step 'desktop left double-click produced no transform: OK'
 
     # Middle-click on desktop -> transform (never left double-click).
     $sm = Read-Status

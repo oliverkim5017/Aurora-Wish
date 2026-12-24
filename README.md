@@ -132,6 +132,8 @@ MSB3277 warning about an unused WPF reference assembly.
 npm test                                    # Node unit tests: 14 tests
 node tests/browser-smoke.mjs               # real Chrome via CDP: standalone scene, audio, camera
 node tests/preview-contract.test.mjs       # mocked host bridge: preview commands/state/handFrame/disconnect
+node tests/wallpaper-coords.test.mjs       # normalized host pointer mapping at simulated 125% DPI
+node tests/host-relay-smoke.mjs            # real host: wallpaper handFrame -> preview relay
 pwsh -NoProfile -File tests\host-smoke.ps1 # real host, filesystem, Win32 topology, desktop input
 ```
 
@@ -142,22 +144,36 @@ pwsh -NoProfile -File tests\host-smoke.ps1 # real host, filesystem, Win32 topolo
 - **`tests/browser-smoke.mjs`** — serves `web/` on loopback, launches headless
   Chrome with WebGL, drives real mouse input, asserts pointer/glow/gust/
   transform and rapid-retarget stability, starts AudioContext from the Enter
-  click and toggles sound via toolbar/M, runs the no-camera and fake-camera
-  paths, and rejects any console/page error or third-party runtime request.
+  click and toggles sound via toolbar/M (including rapid-toggle convergence),
+  runs the no-camera and fake-camera paths (including a delayed-camera
+  stop/start race), and rejects any console/page error or third-party runtime
+  request.
   Full-size 1920×1080 captures are written to `tests/artifacts/`
   (`01-tree.png`, `03-heart.png`, `04-snowflake.png`, `05-greeting.png`,
   glow/gust, camera screenshots).
 - **`tests/preview-contract.test.mjs`** — injects a mock `chrome.webview` bridge
   to prove preview sends `previewReady`/commands, waits for `hostState` before
-  morphing, draws relayed hand landmarks, never constructs an AudioContext or
-  calls `getUserMedia`, and disables itself on `connected:false`.
+  morphing, draws relayed hand landmarks, clears on an empty hand-frame,
+  ignores stale optimistic camera state, never constructs an AudioContext or
+  calls `getUserMedia`, disables itself on `connected:false`, and posts
+  `engineFailed` with a visible fallback card when WebGL is disabled.
+- **`tests/wallpaper-coords.test.mjs`** — loads the wallpaper page at a
+  simulated 1536×864 CSS viewport (125% Windows scale on 1920×1080) and proves
+  normalized host pointer messages map correctly into the engine.
+- **`tests/host-relay-smoke.mjs`** — starts the real host with two opt-in
+  loopback WebView2 DevTools ports (`AURORA_WEBVIEW_DEBUG_PORT` for wallpaper,
+  `AURORA_WEBVIEW_PREVIEW_DEBUG_PORT` for preview; only used by this test) and
+  drives both real pages over CDP: injected `cameraStatus`/`handFrame` messages
+  must reach Preview's hand panel and canvas, empty-hand frames must clear it,
+  malformed frames must be rejected, and the relay must recover afterward.
 - **`tests/host-smoke.ps1`** — builds (when using the dev exe), starts the real
   host with `--preview`, verifies single instance and preview lifecycle,
   inspects the actual Win32 parent chain/styles (host parent `WorkerW`, grand
   `Progman`, WS_CHILD, no WS_POPUP, WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
   1920×1080), reveals the desktop with Shell `MinimizeAll`, sends real desktop
   mouse input, and checks pointer forwarding, middle-click transform, taskbar
-  gating/pointerLeave, held-button leave, clean Stop, normal wallpaper restore,
+  gating/pointerLeave, held-button leave, that left click/hold and desktop left
+  double-click never change transforms, clean Stop, normal wallpaper restore,
   and absence of Run/Startup entries. It uses an icon-free upper-centre-right
   desktop point; `-ShellOnly` runs only the preview/lifecycle phase.
   Artifacts include `tests/artifacts/desktop-tree.png`, `desktop-glow.png`,
@@ -206,8 +222,13 @@ docs/superpowers/              approved design, plan, and spike ruling
 - **Status and logs:** `.cache/status.json` is refreshed twice a second with
   `{pid, attached, parentClass, pointerEvents, transforms, pointerOnDesktop,
   lastInputEvent, formation, camera, cameraReason, sound, previewOpen, previewReady,
-  hostHwnd, previewHwnd, wallpaperReady}`. `.cache/logs/host.log` records
+  engineError, hostHwnd, previewHwnd, wallpaperReady}`. `.cache/logs/host.log` records
   lifecycle/state/errors only — never pointer coordinates or camera data.
+- **Pointer messages are normalized 0..1** from host to wallpaper page (then
+  multiplied by the page's CSS viewport), so 125%/150% Windows display scaling
+  lands the orb on the real cursor. WebView2 navigation is limited to
+  `christmas.local`; new windows, downloads, context menus, devtools, zoom, and
+  all permissions except camera capture for that local origin are blocked.
 
 ## Known limits and troubleshooting
 

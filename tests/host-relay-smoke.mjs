@@ -1,0 +1,138 @@
+// Host-level relay test: starts the real host with opt-in WebView2 debug ports,
+// drives the real wallpaper/preview pages through CDP, and verifies the host
+// forwards hand landmarks (and empty-hand clears) from wallpaper to preview.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { CDP, sleep, waitFor } from './cdp.mjs';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const APP_EXE = join(ROOT, 'app', 'ChristmasWallpaper.exe');
+const DEV_EXE = join(ROOT, 'host', 'bin', 'Release', 'net8.0-windows', 'win-x64', 'ChristmasWallpaper.exe');
+const EXE = process.env.AURORA_EXE || (existsSync(APP_EXE) ? APP_EXE : DEV_EXE);
+const STATUS = join(ROOT, '.cache', 'status.json');
+
+function freePort() {
+  return new Promise((res, rej) => {
+    const s = createServer();
+    s.once('error', rej);
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); });
+  });
+}
+function readStatus() {
+  try { return JSON.parse(readFileSync(STATUS, 'utf8')); } catch (_) { return null; }
+}
+async function stopHost() {
+  try { spawnSync(EXE, ['--stop'], { windowsHide: true, timeout: 5000 }); } catch (_) { /* ignore */ }
+  for (let i = 0; i < 40; i++) {
+    const s = readStatus();
+    if (!s) break;
+    await sleep(100);
+  }
+}
+async function fetchTarget(port, match, timeoutMs = 12000) {
+  return waitFor(`CDP target on ${port} matching ${match}`, async () => {
+    const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    return list.find((t) => t.type === 'page' && typeof t.url === 'string' && t.url.includes(match)) || null;
+  }, { timeoutMs, intervalMs: 200 });
+}
+
+let host = null;
+let wall = null;
+let prev = null;
+let wallCdp = null;
+let prevCdp = null;
+
+try {
+  if (!existsSync(EXE)) throw new Error('Missing host executable: ' + EXE);
+  await stopHost();
+  await sleep(350);
+  const debugWallPort = await freePort();
+  let debugPreviewPort = await freePort();
+  while (debugPreviewPort === debugWallPort) debugPreviewPort = await freePort();
+  host = spawn(EXE, ['--preview'], {
+    env: {
+      ...process.env,
+      AURORA_WEBVIEW_DEBUG_PORT: String(debugWallPort),
+      AURORA_WEBVIEW_PREVIEW_DEBUG_PORT: String(debugPreviewPort),
+    },
+    stdio: 'ignore',
+  });
+
+  await waitFor('host status with preview ready + attached', () => {
+    const s = readStatus();
+    return s && s.pid === host.pid && s.previewReady === true && s.attached === true && s.previewHwnd;
+  }, { timeoutMs: 30000, intervalMs: 200 });
+  const st = readStatus();
+  console.log(`  host pid=${st.pid} attached=${st.attached} previewReady=${st.previewReady}`);
+
+  wall = await fetchTarget(debugWallPort, 'mode=wallpaper');
+  prev = await fetchTarget(debugPreviewPort, 'mode=preview');
+  wallCdp = new CDP(wall.webSocketDebuggerUrl);
+  prevCdp = new CDP(prev.webSocketDebuggerUrl);
+  await wallCdp.ready; await prevCdp.ready;
+  const errors = [];
+  const hook = (p) => errors.push(p.exceptionDetails?.exception?.description || 'exception');
+  wallCdp.on('Runtime.exceptionThrown', hook);
+  prevCdp.on('Runtime.exceptionThrown', hook);
+  await wallCdp.send('Runtime.enable');
+  await prevCdp.send('Runtime.enable');
+
+  const pState = () => prevCdp.evaluate('window.__aurora.getState()');
+  const wPost = (msg) => wallCdp.evaluate(`window.chrome.webview.postMessage(${JSON.stringify(msg)})`);
+  await waitFor('preview page ready', async () => (await pState()).mode === 'preview', { timeoutMs: 10000 });
+  await prevCdp.evaluate("document.querySelector('#enterBtn').click()");
+  await waitFor('preview entered', async () => (await pState()).entered === true, { timeoutMs: 4000 });
+  await sleep(250);
+
+  // Simulate a camera becoming active (no physical camera on this PC) from the
+  // wallpaper page so Preview reveals the hand panel.
+  await wPost({ type: 'cameraStatus', status: 'active', reason: null });
+  await waitFor('preview sees camera active + hand panel', async () => {
+    const s = await pState();
+    return s.connected === true && s.camera.status === 'active' && (await prevCdp.evaluate("document.querySelector('#handPanel').hidden")) === false;
+  }, { timeoutMs: 5000, intervalMs: 100 });
+
+  const pts = [];
+  for (let i = 0; i < 21; i++) pts.push(0.36 + i * 0.011, 0.58 - i * 0.009);
+  await wPost({ type: 'handFrame', points: pts, label: 'Open_Palm', score: 0.93 });
+  await waitFor('preview receives relayed handFrame', async () => (await pState()).skeletonFrames >= 1, { timeoutMs: 4000, intervalMs: 80 });
+  assert.match(await prevCdp.evaluate("document.querySelector('#handLabel').textContent"), /Open palm/i, 'relayed gesture label shown');
+  const painted = await prevCdp.evaluate(`(() => { const c = document.querySelector('#handCanvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n; })()`);
+  assert.ok(painted > 50, `relayed skeleton must be drawn on preview canvas (painted=${painted})`);
+  console.log(`  real host relayed handFrame -> preview skeleton painted pixels=${painted}`);
+
+  // Empty-hand frame clears the preview skeleton and resets the label.
+  await wPost({ type: 'handFrame', points: [], label: 'None', score: 0 });
+  await waitFor('preview clears on empty handFrame', async () => {
+    const s = await pState();
+    const label = await prevCdp.evaluate("document.querySelector('#handLabel').textContent");
+    return s.skeletonFrames >= 2 && /No hand/i.test(label);
+  }, { timeoutMs: 4000, intervalMs: 80 });
+  const cleared = await prevCdp.evaluate(`(() => { const c = document.querySelector('#handCanvas'); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n; })()`);
+  assert.equal(cleared, 0, 'empty hand frame clears canvas');
+  const framesAfterClear = (await pState()).skeletonFrames;
+
+  // Malformed frame must be ignored by the host, and the relay must remain usable.
+  await wPost({ type: 'handFrame', points: [1, 2, 3], label: 'Open_Palm', score: 1 });
+  await wPost({ type: 'handFrame', points: pts.map(() => 'x'), label: 'Open_Palm', score: 1 });
+  await sleep(350);
+  assert.equal((await pState()).skeletonFrames, framesAfterClear, 'malformed handFrames are not forwarded');
+  await wPost({ type: 'handFrame', points: pts, label: 'Closed_Fist', score: 0.9 });
+  await waitFor('relay still works after malformed frames', async () => (await pState()).skeletonFrames > framesAfterClear, { timeoutMs: 3000, intervalMs: 80 });
+  assert.match(await prevCdp.evaluate("document.querySelector('#handLabel').textContent"), /Closed fist/i);
+  assert.deepEqual(errors, [], 'no page errors in relay participants');
+  console.log('  empty-hand clear + malformed-frame rejection + recovery: OK');
+} catch (err) {
+  console.error('host-relay-smoke: FAIL —', err.message);
+  process.exitCode = 1;
+} finally {
+  try { wallCdp?.close(); } catch (_) {}
+  try { prevCdp?.close(); } catch (_) {}
+  await stopHost();
+  if (host) { try { host.kill(); } catch (_) {} await sleep(300); }
+}
+if (!process.exitCode) console.log('host-relay-smoke: PASS');

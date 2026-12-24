@@ -94,9 +94,12 @@ async function run() {
     assert.equal(await cdp.evaluate("getComputedStyle(document.querySelector('#intro')).visibility"), 'hidden');
 
     // Audio: entering with "Play music" checked starts the local synthesized soundscape.
-    await waitFor('audio enabled after Enter', async () => (await state()).audio.enabled === true, { timeoutMs: 5000, intervalMs: 80 });
+    await waitFor('audio enabled after Enter', async () => {
+      const a = (await state()).audio;
+      return a.enabled === true && a.contextState === 'running';
+    }, { timeoutMs: 5000, intervalMs: 80 });
     let audio = (await state()).audio;
-    assert.ok(['running', 'suspended'].includes(audio.contextState), `audio context state: ${audio.contextState}`);
+    assert.equal(audio.contextState, 'running', 'enabled audio must have a running AudioContext');
     console.log(`  audio after Enter: enabled=${audio.enabled}, context=${audio.contextState}`);
     // Toolbar sound button toggles off and back on.
     await clickSel('#soundBtn');
@@ -112,6 +115,20 @@ async function run() {
     await waitFor('audio off via M', async () => (await state()).audio.enabled === false, { timeoutMs: 4000, intervalMs: 80 });
     await pressKey('m');
     await waitFor('audio on via M', async () => (await state()).audio.enabled === true, { timeoutMs: 4000, intervalMs: 80 });
+    // Serialized desired state: after a real suspend, two synchronous toggles from
+    // disabled must end disabled (off -> on -> off), not both latch on.
+    await clickSel('#soundBtn');
+    await waitFor('audio off before rapid toggles', async () => (await state()).audio.enabled === false, { timeoutMs: 4000, intervalMs: 80 });
+    await sleep(850);
+    await cdp.evaluate("document.querySelector('#soundBtn').click(); document.querySelector('#soundBtn').click();");
+    await sleep(900);
+    audio = (await state()).audio;
+    assert.equal(audio.enabled, false, `two rapid toggles from disabled must end disabled; got enabled=${audio.enabled}, context=${audio.contextState}`);
+    await clickSel('#soundBtn');
+    await waitFor('audio re-enabled after rapid toggles', async () => {
+      const a = (await state()).audio;
+      return a.enabled === true && a.contextState === 'running';
+    }, { timeoutMs: 5000, intervalMs: 80 });
     await shot('02-entered.png');
 
     // Formation pills via real clicks + gather/bloom settle + captures.
@@ -290,6 +307,50 @@ async function runCameraChecks() {
         await click('#camBtn');
         await waitFor('camera stopped', async () => (await state()).camera.status === 'off', { timeoutMs: 6000, intervalMs: 100 });
         assert.equal(await cdp.evaluate("document.querySelector('#handPanel').hidden"), true);
+
+        // (c) Delayed getUserMedia + stop/start race: a stale first start must never
+        // attach its late stream or leak its tracks once a second start is running.
+        await cdp.send('Page.navigate', { url: `${server.url}/index.html?mode=standalone&hint=0` });
+        await waitFor('ready (delayed camera)', () => cdp.evaluate("document.body.dataset.ready === 'true'"), { timeoutMs: 25000 });
+        await waitFor('tree settled (delayed camera)', async () => (await state()).settled, { timeoutMs: 30000 });
+        await cdp.evaluate(`(() => {
+          const md = navigator.mediaDevices;
+          window.__origGUM = md.getUserMedia.bind(md);
+          window.__gumWaiters = [];
+          window.__gumCalls = 0;
+          window.__trackStops = 0;
+          md.enumerateDevices = async () => [{ kind: 'videoinput', deviceId: 'fake', label: 'Fake Camera', groupId: 'fake' }];
+          md.getUserMedia = async (constraints) => {
+            window.__gumCalls++;
+            const call = window.__gumCalls;
+            if (call <= 2) await new Promise((resolve) => { window.__gumWaiters[call] = resolve; });
+            const stream = await window.__origGUM(constraints);
+            for (const t of stream.getTracks()) { const stop = t.stop.bind(t); t.stop = () => { window.__trackStops++; stop(); }; }
+            return stream;
+          };
+        })()`);
+        await click('#handBtn');
+        await waitFor('first getUserMedia pending', async () => (await cdp.evaluate('window.__gumCalls')) === 1, { timeoutMs: 45000, intervalMs: 200 });
+        await click('#enterBtn');
+        await waitFor('entered while camera pending', async () => (await state()).entered === true, { timeoutMs: 4000 });
+        await click('#camBtn');
+        await waitFor('camera off after cancelling pending start', async () => (await state()).camera.status === 'off', { timeoutMs: 5000 });
+        // Restart while the stale first attempt is still pending; the second
+        // attempt is also awaiting getUserMedia, so it is still "starting".
+        await click('#camBtn');
+        await waitFor('second getUserMedia pending', async () => (await cdp.evaluate('window.__gumCalls')) === 2, { timeoutMs: 15000, intervalMs: 120 });
+        // Resolve the obsolete first attempt while the second is still in flight.
+        await cdp.evaluate('window.__gumWaiters[1]()');
+        await sleep(900);
+        const raceState = await state();
+        assert.equal(raceState.camera.status, 'starting', 'stale first attempt must not promote itself to active while second start is pending');
+        assert.ok((await cdp.evaluate('window.__trackStops')) >= 1, 'stale first stream tracks must be stopped, not leaked');
+        await cdp.evaluate('window.__gumWaiters[2]()');
+        await waitFor('second camera start active', async () => (await state()).camera.status === 'active', { timeoutMs: 10000, intervalMs: 150 });
+        await click('#camBtn');
+        await waitFor('camera stopped after race', async () => (await state()).camera.status === 'off', { timeoutMs: 6000, intervalMs: 100 });
+        console.log('  camera start/stop generation guard: OK');
+
         const bad = requests.filter((u) => !u.startsWith(server.url) && !u.startsWith('data:') && !u.startsWith('blob:'));
         assert.deepEqual(bad, [], 'camera pipeline uses only local bundled assets');
         assert.deepEqual(errs, [], 'no fake-camera page errors');
