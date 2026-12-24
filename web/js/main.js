@@ -22,7 +22,9 @@ const els = {
   musicCheck: $('#musicCheck'),
   introError: $('#introError'),
   toolbar: $('#toolbar'),
-  pills: Array.from(document.querySelectorAll('.pill')),
+  pills: Array.from(document.querySelectorAll('.pill[data-formation]')),
+  addPhotoBtn: $('#addPhotoBtn'),
+  introAddPhotoBtn: $('#introAddPhotoBtn'),
   camBtn: $('#camBtn'),
   soundBtn: $('#soundBtn'),
   helpBtn: $('#helpBtn'),
@@ -545,6 +547,8 @@ async function boot() {
     const off = !previewConnected;
     for (const b of [...els.pills, els.camBtn, els.soundBtn, els.enterBtn]) b.disabled = off;
     els.handBtn.disabled = off;
+    els.addPhotoBtn.disabled = off;
+    els.introAddPhotoBtn.disabled = off;
   }
 
   function handlePreviewHostState(msg) {
@@ -873,6 +877,8 @@ async function boot() {
     await setAudioEnabled(els.musicCheck.checked);
   });
   els.handBtn.addEventListener('click', enableCameraForEntry);
+  els.introAddPhotoBtn.addEventListener('click', () => previewSend('addPhotos'));
+  els.addPhotoBtn.addEventListener('click', () => { previewSend('addPhotos'); els.addPhotoBtn.blur(); });
   els.camBtn.addEventListener('click', () => { toggleCamera(); els.camBtn.blur(); });
   els.soundBtn.addEventListener('click', () => { toggleSound(); els.soundBtn.blur(); });
   for (const pill of els.pills) {

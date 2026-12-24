@@ -87,11 +87,29 @@ async function run() {
     await waitSettled(500);
     await shot('01-tree.png');
 
+    // Add-photo controls are preview-only and must never appear in standalone mode.
+    const addPhotoDisplays = () => cdp.evaluate(`(() => {
+      const display = (sel) => { const el = document.querySelector(sel); return el ? getComputedStyle(el).display : null; };
+      return { intro: display('#introAddPhotoBtn'), toolbar: display('#addPhotoBtn') };
+    })()`);
+    let addUi = await addPhotoDisplays();
+    assert.equal(addUi.intro, 'none', 'welcome Add photos button hidden in standalone mode');
+    assert.equal(addUi.toolbar, 'none', 'toolbar Add photo button hidden in standalone mode');
+
     // Enter with mouse through the real welcome button, then confirm the overlay is gone.
     await clickSel('#enterBtn');
     await waitFor('entered', () => cdp.evaluate("document.body.dataset.entered === 'true'"), { timeoutMs: 4000 });
     await sleep(950);
     assert.equal(await cdp.evaluate("getComputedStyle(document.querySelector('#intro')).visibility"), 'hidden');
+    addUi = await addPhotoDisplays();
+    assert.equal(addUi.intro, 'none', 'welcome Add photos button stays hidden in standalone mode after entry');
+    assert.equal(addUi.toolbar, 'none', 'toolbar Add photo button stays hidden in standalone mode after entry');
+    // Wallpaper uses the same non-preview mode and must keep them hidden too.
+    await cdp.evaluate("document.body.dataset.mode = 'wallpaper'");
+    addUi = await addPhotoDisplays();
+    assert.equal(addUi.intro, 'none', 'welcome Add photos button hidden in wallpaper mode');
+    assert.equal(addUi.toolbar, 'none', 'toolbar Add photo button hidden in wallpaper mode');
+    await cdp.evaluate("document.body.dataset.mode = 'standalone'");
 
     // Audio: entering with "Play music" checked starts the local synthesized soundscape.
     await waitFor('audio enabled after Enter', async () => {

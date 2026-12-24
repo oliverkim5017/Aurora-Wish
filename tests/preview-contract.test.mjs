@@ -78,6 +78,19 @@ async function run() {
   const handState = (cameraStatus, cameraEnabled, extra = {}) => ({
     type: 'hostState', formation: 0, cameraStatus, cameraReason: null, cameraEnabled, soundEnabled: false, previewOpen: true, connected: true, ...extra,
   });
+  const addPhotoUi = () => cdp.evaluate(`(() => {
+    const read = (sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return { exists: false };
+      const cs = getComputedStyle(el);
+      return {
+        exists: true, display: cs.display, visibility: cs.visibility, disabled: el.disabled,
+        visible: el.checkVisibility({ opacityProperty: true, visibilityProperty: true }),
+        label: el.textContent.trim(),
+      };
+    };
+    return { intro: read('#introAddPhotoBtn'), toolbar: read('#addPhotoBtn') };
+  })()`);
 
   try {
     const url = `${server.url}/index.html?mode=preview&hint=0`;
@@ -101,6 +114,18 @@ async function run() {
     assert.equal(await cdp.evaluate("document.querySelector('#intro').checkVisibility()"), true);
     assert.equal(await cdp.evaluate("(() => { const el = document.querySelector('#photoLayer'); return el ? getComputedStyle(el).visibility + '/' + getComputedStyle(el).pointerEvents : 'missing #photoLayer'; })()"), 'hidden/none', 'photo layer exists and stays hidden/click-through while the intro is open');
 
+    // Add-photo buttons: visible in preview and each posts one addPhotos command to the host.
+    let addUi = await addPhotoUi();
+    assert.equal(addUi.intro.exists, true, 'welcome Add photos button exists');
+    assert.equal(addUi.toolbar.exists, true, 'toolbar Add photo button exists');
+    assert.notEqual(addUi.intro.display, 'none', 'welcome Add photos button is shown in preview mode');
+    assert.equal(addUi.intro.visible, true, 'welcome Add photos button is visible on the welcome screen');
+    assert.equal(addUi.intro.label, 'Add photos');
+    assert.notEqual(addUi.toolbar.display, 'none', 'toolbar Add photo button is shown in preview mode');
+    assert.equal(addUi.toolbar.label, 'Add photo');
+    await clickSel('#introAddPhotoBtn');
+    await waitFor('addPhotos command from welcome button', async () => (await outbox()).filter((m) => m && m.type === 'command' && m.action === 'addPhotos').length === 1, { timeoutMs: 3000 });
+
     // Enter with mouse: hides overlay, applies music choice via command, never creates AudioContext.
     await clickSel('#enterBtn');
     await waitFor('entered in preview', async () => (await state()).entered === true, { timeoutMs: 4000 });
@@ -111,6 +136,15 @@ async function run() {
     assert.equal(await gmCalled(), 0, 'preview must not call getUserMedia');
     await waitFor('overlay hidden after Enter', () => cdp.evaluate("getComputedStyle(document.querySelector('#intro')).visibility === 'hidden'"), { timeoutMs: 2500, intervalMs: 80 });
     assert.deepEqual((await state()).photos, { count: 0, hoveredId: null, items: [] }, 'no photo snowflakes before the host sends photos');
+    await waitFor('toolbar Add photo visible after entering', async () => (await addPhotoUi()).toolbar.visible === true, { timeoutMs: 2500, intervalMs: 80 });
+    await clickSel('#addPhotoBtn');
+    await waitFor('addPhotos command from toolbar button', async () => (await outbox()).filter((m) => m && m.type === 'command' && m.action === 'addPhotos').length === 2, { timeoutMs: 3000 });
+    assert.equal(await cdp.evaluate("document.body.dataset.formation"), 'heart', 'Add photo click does not affect formation controls');
+    assert.deepEqual(
+      (await outbox()).filter((m) => m && m.type === 'command' && m.action === 'addPhotos'),
+      [{ type: 'command', action: 'addPhotos' }, { type: 'command', action: 'addPhotos' }],
+      'both add-photo buttons post the exact host command',
+    );
 
     // Photo snowflakes: host `photos` descriptors render as tiny snowflakes that enlarge under a real pointer.
     const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n0sAAAAASUVORK5CYII=';
@@ -253,12 +287,24 @@ async function run() {
     assert.equal(await cdp.evaluate("document.querySelector('#disconnectedBanner').checkVisibility()"), true);
     assert.equal(await cdp.evaluate("document.querySelector('#soundBtn').disabled"), true, 'toolbar disabled when disconnected');
     assert.equal(await cdp.evaluate("document.querySelector('.pill').disabled"), true, 'formation pills disabled when disconnected');
+    const addUiOff = await addPhotoUi();
+    assert.equal(addUiOff.intro.disabled, true, 'welcome Add photos disabled when disconnected');
+    assert.equal(addUiOff.toolbar.disabled, true, 'toolbar Add photo disabled when disconnected');
     await move(640, 430); await sleep(30);
     await press(640, 430); await sleep(40); await release(640, 430);
     await cdp.evaluate("document.querySelector('.pill[data-formation=\"2\"]').click()");
+    await cdp.evaluate("document.querySelector('#addPhotoBtn').click(); document.querySelector('#introAddPhotoBtn').click()");
     await sleep(250);
     const afterDisconnect = await outbox();
     assert.equal(afterDisconnect.length, beforeDisconnect.length, 'no commands emitted while disconnected');
+    await sendHost({ ...handState('active', true), connected: true, formation: 0, soundEnabled: true });
+    await waitFor('add-photo buttons re-enabled on reconnect', async () => {
+      const ui = await addPhotoUi();
+      return ui.intro.disabled === false && ui.toolbar.disabled === false;
+    }, { timeoutMs: 2000, intervalMs: 80 });
+    const addUiOn = await addPhotoUi();
+    assert.equal(addUiOn.intro.disabled, false, 'welcome Add photos enabled after reconnect');
+    assert.equal(addUiOn.toolbar.disabled, false, 'toolbar Add photo enabled after reconnect');
 
     // Reload: camera-starting flow keeps overlay up until host reports active.
     await cdp.send('Page.navigate', { url });
