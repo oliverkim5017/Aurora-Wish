@@ -85,9 +85,11 @@ float d = length(f - off);
 float r = (0.035 + 0.055 * h2) * sizeMul;
 float core = exp(-d * d / (r * r * 0.42));
 float halo = exp(-d * d / (r * r * 2.8)) * 0.22;
+// Fade the glow to zero at the cell edge so neighboring cells don't cut it into squares.
+float edge = smoothstep(0.0, 0.14, 0.5 - abs(f.x)) * smoothstep(0.0, 0.14, 0.5 - abs(f.y));
 float tw = 0.62 + 0.38 * sin(time * (0.55 + 1.9 * h) + h2 * 37.0 + seed);
 vec3 tint = mix(vec3(0.68, 0.82, 1.0), vec3(1.0, 0.85, 0.67), step(0.86, h2));
-return tint * (core + halo) * tw * (0.68 + 0.5 * h);
+return tint * (core + halo) * edge * tw * (0.68 + 0.5 * h);
 }
 float auroraBand(vec2 p, float t, float y0, float thick, float amp, float seed, float speed) {
 float x = p.x * 1.08 + seed * 2.7 + uTilt.x * 0.035 + uGust * 0.06;

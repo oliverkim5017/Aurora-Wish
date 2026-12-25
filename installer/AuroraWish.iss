@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8F3C2A6E-5B1D-4C7A-9E2F-1A6B3C4D5E7F}
 AppName=Aurora Wish
-AppVersion=1.0.0
+AppVersion=0.1.0
 AppPublisher=fadesinc
 DefaultDirName={autopf}\AuroraWish
 DefaultGroupName=Aurora Wish

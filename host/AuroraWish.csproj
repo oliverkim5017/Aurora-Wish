@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>AuroraWish</AssemblyName>
-    <Version>1.0.0</Version>
+    <Version>0.1.0</Version>
     <RootNamespace>AuroraWish</RootNamespace>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
