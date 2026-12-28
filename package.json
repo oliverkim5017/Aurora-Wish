@@ -1,13 +1,17 @@
 {
   "name": "aurora-wish",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/gestures.test.mjs tests/formations.test.mjs",
+    "test": "node --test tests/gestures.test.mjs tests/formations.test.mjs tests/shader-clock.test.mjs",
+    "clock-alloc-test": "node --expose-gc tests/shader-clock-alloc.mjs",
+    "clock-gpu-test": "node tests/shader-clock-gpu.test.mjs",
     "smoke": "node tests/browser-smoke.mjs",
     "star-test": "node --test tests/star-halo.test.mjs",
     "preview-test": "node tests/preview-contract.test.mjs",
     "coords-test": "node tests/wallpaper-coords.test.mjs",
+    "typography-test": "node tests/typography-fit.test.mjs",
     "relay-test": "node tests/host-relay-smoke.mjs"
   }
 }

@@ -22,7 +22,7 @@ test('sky star halos do not clip at cell boundaries', async () => {
         .map((s) => gl0.getShaderSource(s))
         .find((s) => s.includes('starLayer'));
       const start = fsSource.indexOf('float hash12');
-      const end = fsSource.indexOf('float auroraBand');
+      const end = fsSource.indexOf('vec2 auroraDetail');
       if (start < 0 || end < 0) return { error: 'could not locate star functions in sky shader' };
       const starFns = fsSource.slice(start, end);
       const width = 1440, height = 960, cells = 12, rows = 8;
@@ -38,8 +38,8 @@ test('sky star halos do not clip at cell boundaries', async () => {
       const out = [];
       for (const [scale, sizeMul] of [[24, 1.70], [43, 1.15], [73, 0.95], [112, 0.85]]) {
         const vs = compile(gl.VERTEX_SHADER, '#version 300 es\\nprecision highp float;\\nout vec2 vUv;\\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));vUv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}');
-        const fs = compile(gl.FRAGMENT_SHADER, '#version 300 es\\nprecision highp float;\\nin vec2 vUv;\\nout vec4 outColor;\\n' +
-          starFns + '\\nvoid main(){vec2 p=vUv*vec2(' + cells + '.0,' + rows + '.0)/' + scale.toFixed(1) + ';vec3 c=starLayer(p,' + scale.toFixed(1) + ',1.0,0.0,0.0,' + sizeMul.toFixed(2) + ');outColor=vec4(c,1.0);}');
+        const fs = compile(gl.FRAGMENT_SHADER, '#version 300 es\\nprecision highp float;\\nin vec2 vUv;\\nout vec4 outColor;\\nuniform vec2 uTwinkle;\\n' +
+          starFns + '\\nvoid main(){vec2 p=vUv*vec2(' + cells + '.0,' + rows + '.0)/' + scale.toFixed(1) + ';vec3 c=starLayer(p,' + scale.toFixed(1) + ',1.0,0.0,' + sizeMul.toFixed(2) + ');outColor=vec4(c,1.0);}');
         const prog = gl.createProgram(); gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
         if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || 'link failed');
         gl.viewport(0, 0, width, height); gl.useProgram(prog); gl.drawArrays(gl.TRIANGLES, 0, 3);

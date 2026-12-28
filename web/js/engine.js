@@ -5,6 +5,8 @@ const TAU = Math.PI * 2;
 const GATHER_DUR = 0.30;
 const TRAIL_MAX = 190;
 const ORB_MAX = 8;
+export const DRIFT_EPOCH_SECONDS = 28800;
+export const DRIFT_FADE_SECONDS = 30;
 
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -26,6 +28,66 @@ function gauss(rng) {
   return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v);
 }
 
+function wrapPhase(radians) {
+  const phase = radians % TAU;
+  return phase < 0 ? phase + TAU : phase;
+}
+
+export function createShaderClock() {
+  return {
+    frame: 0,
+    particleTwinkleA: 0,
+    particleTwinkleB: 0,
+    starTwinkleA: 0,
+    starTwinkleB: 0,
+    starPhase: 0,
+    slowA: 0,
+    slowB: 0,
+    wave0A: 0,
+    wave0B: 0,
+    wave1A: 0,
+    wave1B: 0,
+    wave2A: 0,
+    wave2B: 0,
+    wave3: 0,
+    driftTimeA: 0,
+    driftTimeB: 0,
+    driftBlend: 0,
+  };
+}
+
+export function updateShaderClock(time, out) {
+  out.frame = time - Math.floor(time);
+  out.particleTwinkleA = wrapPhase(time * 0.65);
+  out.particleTwinkleB = wrapPhase(time * 2.3);
+  out.starTwinkleA = wrapPhase(time * 0.55);
+  out.starTwinkleB = wrapPhase(time * 1.9);
+  out.starPhase = wrapPhase(time * 0.37);
+  out.slowA = wrapPhase(time * 0.20);
+  out.slowB = wrapPhase(time * 0.16);
+  out.wave0A = wrapPhase(time * 0.105);
+  out.wave0B = wrapPhase(time * 0.145);
+  out.wave1A = wrapPhase(time * 0.105 * 0.78);
+  out.wave1B = wrapPhase(time * 0.145 * 0.78);
+  out.wave2A = wrapPhase(time * 0.105 * 1.16);
+  out.wave2B = wrapPhase(time * 0.145 * 1.16);
+  out.wave3 = wrapPhase(time * 0.070);
+
+  const k = Math.floor(time / DRIFT_EPOCH_SECONDS);
+  const r = time - k * DRIFT_EPOCH_SECONDS;
+  out.driftTimeA = k === 0 ? r : DRIFT_FADE_SECONDS + r;
+  if (r >= DRIFT_EPOCH_SECONDS - DRIFT_FADE_SECONDS) {
+    const b = r - (DRIFT_EPOCH_SECONDS - DRIFT_FADE_SECONDS);
+    const x = b / DRIFT_FADE_SECONDS;
+    out.driftTimeB = b;
+    out.driftBlend = x * x * (3 - 2 * x);
+  } else {
+    out.driftTimeB = 0;
+    out.driftBlend = 0;
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- shaders
 const SKY_VS = `#version 300 es
 precision highp float;
@@ -41,12 +103,22 @@ precision highp float;
 in vec2 vUv;
 out vec4 outColor;
 uniform vec2 uResolution;
-uniform float uTime;
+uniform float uDriftTimeA;
+uniform float uDriftTimeB;
+uniform float uDriftBlend;
 uniform float uGlow;
 uniform float uGust;
 uniform float uFlash;
 uniform float uAspect;
 uniform vec2 uTilt;
+uniform vec2 uTwinkle;
+uniform float uStarPhase;
+uniform vec2 uSlow;
+uniform vec2 uWaveA;
+uniform vec2 uWaveB;
+uniform vec2 uWaveC;
+uniform float uWave3;
+uniform float uFramePhase;
 
 float hash12(vec2 p) {
 vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -72,7 +144,7 @@ for (int i = 0; i < 4; i++) {
 }
 return v;
 }
-vec3 starLayer(vec2 p, float scale, float density, float seed, float time, float sizeMul) {
+vec3 starLayer(vec2 p, float scale, float density, float seed, float sizeMul) {
 vec2 gp = p * scale + seed * 7.3;
 vec2 id = floor(gp);
 vec2 f = fract(gp) - 0.5;
@@ -87,19 +159,28 @@ float core = exp(-d * d / (r * r * 0.42));
 float halo = exp(-d * d / (r * r * 2.8)) * 0.22;
 // Fade the glow to zero at the cell edge so neighboring cells don't cut it into squares.
 float edge = smoothstep(0.0, 0.14, 0.5 - abs(f.x)) * smoothstep(0.0, 0.14, 0.5 - abs(f.y));
-float tw = 0.62 + 0.38 * sin(time * (0.55 + 1.9 * h) + h2 * 37.0 + seed);
+float tw = 0.62 + 0.38 * sin(uTwinkle.x + h * uTwinkle.y + h2 * 37.0 + seed);
 vec3 tint = mix(vec3(0.68, 0.82, 1.0), vec3(1.0, 0.85, 0.67), step(0.86, h2));
 return tint * (core + halo) * edge * tw * (0.68 + 0.5 * h);
 }
-float auroraBand(vec2 p, float t, float y0, float thick, float amp, float seed, float speed) {
+vec2 auroraDetail(float x, float seed, float speed, float driftTime) {
+float curtain = fbm(vec2(x * 7.5 + driftTime * 0.14 * speed + seed, seed * 3.1 + driftTime * 0.035));
+float fine = noise(vec2(x * 31.0 + driftTime * 0.25 * speed + seed * 2.0, seed * 5.0));
+return vec2(curtain, fine);
+}
+float auroraBand(vec2 p, vec2 wavePhase, float sharedPhase, float y0, float thick, float amp, float seed, float speed) {
 float x = p.x * 1.08 + seed * 2.7 + uTilt.x * 0.035 + uGust * 0.06;
-float wave = amp * (0.58 * sin(x * 2.05 + t * 0.105 * speed + seed * 1.9)
-                  + 0.28 * sin(x * 3.83 - t * 0.145 * speed + seed * 3.1)
-                  + 0.14 * sin(x * 7.10 + t * 0.070 + seed * 0.7));
+float wave = amp * (0.58 * sin(x * 2.05 + wavePhase.x + seed * 1.9)
+                  + 0.28 * sin(x * 3.83 - wavePhase.y + seed * 3.1)
+                  + 0.14 * sin(x * 7.10 + sharedPhase + seed * 0.7));
 float dy = p.y - (y0 + wave);
 float body = smoothstep(-0.022, 0.018, dy) * exp(-max(dy, 0.0) / thick);
-float curtain = fbm(vec2(x * 7.5 + t * 0.14 * speed + seed, seed * 3.1 + t * 0.035));
-float fine = noise(vec2(x * 31.0 + t * 0.25 * speed + seed * 2.0, seed * 5.0));
+vec2 detail = auroraDetail(x, seed, speed, uDriftTimeA);
+if (uDriftBlend > 0.0) {
+detail = mix(detail, auroraDetail(x, seed, speed, uDriftTimeB), uDriftBlend);
+}
+float curtain = detail.x;
+float fine = detail.y;
 float rays = smoothstep(0.18, 0.82, curtain) * 0.82 + 0.18 + 0.16 * fine;
 float hem = smoothstep(-0.04, 0.04, dy) * (1.0 - smoothstep(0.0, 0.045, dy));
 return body * rays + hem * 0.18 * (0.4 + 0.6 * curtain);
@@ -115,7 +196,6 @@ return mix(c, c3, smoothstep(0.15, 0.95, x * 0.7 + w2 * 0.6));
 void main() {
 vec2 uv = vUv;
 vec2 q = vec2((uv.x - 0.5) * uAspect, uv.y - 0.5);
-float t = uTime;
 float glow = uGlow;
 float gust = uGust;
 
@@ -132,37 +212,45 @@ col += vec3(0.016, 0.050, 0.115) * exp(-dc * dc * 3.0) * (0.82 + 0.55 * glow + 0
 col += vec3(0.045, 0.020, 0.012) * exp(-dc * dc * 5.5) * glow * 0.34;
 
 float band = exp(-pow((q.y - 0.035 - 0.34 * q.x) * 3.1, 2.0));
-float n1 = fbm(vec2(q.x * 3.0 + 2.4, q.y * 7.5 + 1.2 + t * 0.006));
+float n1 = fbm(vec2(q.x * 3.0 + 2.4, q.y * 7.5 + 1.2 + uDriftTimeA * 0.006));
+if (uDriftBlend > 0.0) {
+float n1New = fbm(vec2(q.x * 3.0 + 2.4, q.y * 7.5 + 1.2 + uDriftTimeB * 0.006));
+n1 = mix(n1, n1New, uDriftBlend);
+}
 col += vec3(0.065, 0.115, 0.27) * band * smoothstep(0.30, 0.85, n1) * (0.42 + 0.25 * glow);
 
 float starFade = smoothstep(-0.48, -0.08, q.y);
 vec3 stars = vec3(0.0);
-stars += starLayer(q, 24.0, 0.12, 3.1, t, 1.70) * 1.55;
-stars += starLayer(q, 43.0, 0.18, 11.7, t, 1.15) * 1.05;
-stars += starLayer(q, 73.0, 0.24, 27.3, t, 0.95) * 0.78;
-stars += starLayer(q, 112.0, 0.26, 43.9, t, 0.85) * 0.50;
-stars *= starFade * (0.82 + 0.18 * sin(t * 0.37 + q.x * 7.0)) * (1.0 + 0.22 * glow);
+stars += starLayer(q, 24.0, 0.12, 3.1, 1.70) * 1.55;
+stars += starLayer(q, 43.0, 0.18, 11.7, 1.15) * 1.05;
+stars += starLayer(q, 73.0, 0.24, 27.3, 0.95) * 0.78;
+stars += starLayer(q, 112.0, 0.26, 43.9, 0.85) * 0.50;
+stars *= starFade * (0.82 + 0.18 * sin(uStarPhase + q.x * 7.0)) * (1.0 + 0.22 * glow);
 col += stars;
 
 float boost = 0.78 + 0.44 * glow + 0.36 * gust + uFlash * 0.35;
-float slowly = t * 0.20;
-float a1 = auroraBand(q, t, 0.195, 0.185, 0.058, 1.31, 1.00);
-float a2 = auroraBand(q, t, 0.295, 0.105, 0.036, 4.77, 0.78);
-float a3 = auroraBand(q, t, 0.085, 0.155, 0.050, 9.12, 1.16);
-vec3 ac1 = auroraPalette(q.x * 1.1 + 0.22 * sin(slowly + 0.6), 0.9, 0.25);
-vec3 ac2 = auroraPalette(q.x * 0.9 - 0.6 + 0.25 * sin(slowly * 0.8), 0.5, 0.9);
+float a1 = auroraBand(q, uWaveA, uWave3, 0.195, 0.185, 0.058, 1.31, 1.00);
+float a2 = auroraBand(q, uWaveB, uWave3, 0.295, 0.105, 0.036, 4.77, 0.78);
+float a3 = auroraBand(q, uWaveC, uWave3, 0.085, 0.155, 0.050, 9.12, 1.16);
+vec3 ac1 = auroraPalette(q.x * 1.1 + 0.22 * sin(uSlow.x + 0.6), 0.9, 0.25);
+vec3 ac2 = auroraPalette(q.x * 0.9 - 0.6 + 0.25 * sin(uSlow.y), 0.5, 0.9);
 vec3 ac3 = vec3(0.10, 0.76, 0.72) * 0.70 + vec3(0.18, 0.52, 1.0) * 0.30 * smoothstep(-0.8, 0.8, q.x);
 col += a1 * ac1 * 0.50 * boost;
 col += a2 * ac2 * 0.42 * boost;
 col += a3 * ac3 * 0.30 * boost;
-col += vec3(0.06, 0.20, 0.34) * (fbm(vec2(q.x * 2.3 + slowly * 0.3, q.y * 4.8 - 0.1)) - 0.35) * 0.12 * smoothstep(-0.15, 0.45, q.y) * boost;
+float cloud = fbm(vec2(q.x * 2.3 + uDriftTimeA * 0.20 * 0.3, q.y * 4.8 - 0.1));
+if (uDriftBlend > 0.0) {
+float cloudNew = fbm(vec2(q.x * 2.3 + uDriftTimeB * 0.20 * 0.3, q.y * 4.8 - 0.1));
+cloud = mix(cloud, cloudNew, uDriftBlend);
+}
+col += vec3(0.06, 0.20, 0.34) * (cloud - 0.35) * 0.12 * smoothstep(-0.15, 0.45, q.y) * boost;
 
 col += vec3(0.010, 0.028, 0.066) * smoothstep(-0.18, -0.5, q.y);
 
 float vig = smoothstep(1.28, 0.42, length(q * vec2(0.86, 1.02)));
 col *= 0.76 + 0.24 * vig;
 
-float n = hash12(gl_FragCoord.xy + fract(t) * 113.0) - 0.5;
+float n = hash12(gl_FragCoord.xy + uFramePhase * 113.0) - 0.5;
 col += n * 0.012;
 outColor = vec4(max(col, 0.0), 1.0);
 }`;
@@ -176,7 +264,7 @@ layout(location = 3) in float aAlpha;
 layout(location = 4) in float aSeed;
 uniform float uAspect;
 uniform vec2 uResolution;
-uniform float uTime;
+uniform vec2 uTwinkle;
 uniform float uGlow;
 out vec4 vColor;
 void main() {
@@ -184,7 +272,7 @@ gl_Position = vec4(aPos.x / uAspect, aPos.y, 0.0, 1.0);
 float depth = clamp(1.0 + aPos.z * 0.44, 0.55, 1.65);
 float size = aSize * (uResolution.y / 1080.0) * depth * (1.0 + 0.14 * uGlow);
 gl_PointSize = clamp(size, 1.0, 150.0);
-float tw = 1.0 + 0.14 * sin(uTime * (0.65 + aSeed * 2.3) + aSeed * 41.0);
+float tw = 1.0 + 0.14 * sin(uTwinkle.x + aSeed * uTwinkle.y + aSeed * 41.0);
 vec3 cool = aColor;
 vec3 warm = cool * vec3(1.28, 1.02, 0.72) + vec3(0.060, 0.032, 0.004);
 vec3 col = mix(cool, warm, clamp(uGlow * 0.68, 0.0, 1.0));
@@ -285,6 +373,7 @@ export class AuroraEngine {
     this.rand = mulberry32(424242);
     this._initGL();
     this._initState();
+    this._clock = createShaderClock();
     this.resize();
     this._loop = this._loop.bind(this);
     this.lastTs = null;
@@ -293,8 +382,12 @@ export class AuroraEngine {
 
   _initGL() {
     const gl = this.gl;
-    this.sky = createProgram(gl, SKY_VS, SKY_FS, ['uResolution', 'uTime', 'uGlow', 'uGust', 'uFlash', 'uAspect', 'uTilt']);
-    this.part = createProgram(gl, PART_VS, PART_FS, ['uAspect', 'uResolution', 'uTime', 'uGlow']);
+    this.sky = createProgram(gl, SKY_VS, SKY_FS, [
+      'uResolution', 'uGlow', 'uGust', 'uFlash', 'uAspect', 'uTilt',
+      'uTwinkle', 'uStarPhase', 'uSlow', 'uWaveA', 'uWaveB', 'uWaveC', 'uWave3', 'uFramePhase',
+      'uDriftTimeA', 'uDriftTimeB', 'uDriftBlend',
+    ]);
+    this.part = createProgram(gl, PART_VS, PART_FS, ['uAspect', 'uResolution', 'uTwinkle', 'uGlow']);
     this.comp = createProgram(gl, SKY_VS, COMP_FS, ['uTex', 'uTexel', 'uBloom', 'uFlash']);
     this.emptyVao = gl.createVertexArray();
 
@@ -809,6 +902,7 @@ export class AuroraEngine {
     if (this.contextLost) return;
     const w = this.canvas.width, h = this.canvas.height;
     const p = this.pointer;
+    const clock = updateShaderClock(this.time, this._clock);
 
     // 1) particles into offscreen RGBA8 buffer (additive)
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
@@ -822,7 +916,7 @@ export class AuroraEngine {
     gl.useProgram(this.part.prog);
     gl.uniform1f(this.part.uniforms.uAspect, this.aspect);
     gl.uniform2f(this.part.uniforms.uResolution, w, h);
-    gl.uniform1f(this.part.uniforms.uTime, this.time);
+    gl.uniform2f(this.part.uniforms.uTwinkle, clock.particleTwinkleA, clock.particleTwinkleB);
     gl.uniform1f(this.part.uniforms.uGlow, p.glow);
     gl.bindVertexArray(this.partVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.partVbo);
@@ -836,12 +930,22 @@ export class AuroraEngine {
     gl.disable(gl.BLEND);
     gl.useProgram(this.sky.prog);
     gl.uniform2f(this.sky.uniforms.uResolution, w, h);
-    gl.uniform1f(this.sky.uniforms.uTime, this.time);
     gl.uniform1f(this.sky.uniforms.uGlow, p.glow);
     gl.uniform1f(this.sky.uniforms.uGust, Math.min(1, this.gustStrength));
     gl.uniform1f(this.sky.uniforms.uFlash, this.flash);
     gl.uniform1f(this.sky.uniforms.uAspect, this.aspect);
     gl.uniform2f(this.sky.uniforms.uTilt, p.tilt, 0);
+    gl.uniform2f(this.sky.uniforms.uTwinkle, clock.starTwinkleA, clock.starTwinkleB);
+    gl.uniform1f(this.sky.uniforms.uStarPhase, clock.starPhase);
+    gl.uniform2f(this.sky.uniforms.uSlow, clock.slowA, clock.slowB);
+    gl.uniform2f(this.sky.uniforms.uWaveA, clock.wave0A, clock.wave0B);
+    gl.uniform2f(this.sky.uniforms.uWaveB, clock.wave1A, clock.wave1B);
+    gl.uniform2f(this.sky.uniforms.uWaveC, clock.wave2A, clock.wave2B);
+    gl.uniform1f(this.sky.uniforms.uWave3, clock.wave3);
+    gl.uniform1f(this.sky.uniforms.uFramePhase, clock.frame);
+    gl.uniform1f(this.sky.uniforms.uDriftTimeA, clock.driftTimeA);
+    gl.uniform1f(this.sky.uniforms.uDriftTimeB, clock.driftTimeB);
+    gl.uniform1f(this.sky.uniforms.uDriftBlend, clock.driftBlend);
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
